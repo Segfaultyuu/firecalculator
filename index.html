@@ -1,0 +1,2556 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Singapore FIRE Calculator</title>
+<link rel="stylesheet" href="tokens.css" />
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+
+  /* Number input — hide spinners */
+  input[type=number]::-webkit-outer-spin-button,
+  input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+  input[type=number] { -moz-appearance: textfield; }
+
+  /* Range slider styling */
+  input[type=range] {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    background: var(--gray-30);
+    border-radius: 9999px;
+    outline: none;
+  }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 18px; height: 18px;
+    border-radius: 9999px;
+    background: var(--gray-100);
+    cursor: pointer;
+    border: 3px solid #fff;
+    box-shadow: 0 0 0 1px var(--gray-30);
+  }
+  input[type=range]::-moz-range-thumb {
+    width: 18px; height: 18px;
+    border-radius: 9999px;
+    background: var(--gray-100);
+    cursor: pointer;
+    border: 3px solid #fff;
+    box-shadow: 0 0 0 1px var(--gray-30);
+  }
+
+  /* Mobile */
+  @media (max-width: 900px) {
+    main { padding: 24px 16px 60px !important; }
+    header { padding: 12px 16px !important; }
+    .persona-switch { display: none !important; }
+    h1 { font-size: 36px !important; letter-spacing: -1.2px !important; }
+    h2 { font-size: 26px !important; letter-spacing: -0.8px !important; }
+
+    /* charts: stack columns */
+    [style*="grid-template-columns: 1.4fr 1fr"],
+    [style*="grid-template-columns: 1fr 1fr"] { grid-template-columns: 1fr !important; }
+    [style*="grid-template-columns: repeat(3, 1fr)"] { grid-template-columns: 1fr !important; }
+  }
+  @media (max-width: 600px) {
+    main { padding: 16px 12px 60px !important; }
+    h1 { font-size: 30px !important; }
+    h2 { font-size: 22px !important; }
+  }
+</style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- React + Babel pinned -->
+  <script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+
+  <script type="text/javascript">
+// FIRE Math — pure JS, no React
+// All currency in SGD. Returns are nominal where noted.
+
+(function () {
+  // ----- Format helpers -----
+  function fmtMoney(n, opts = {}) {
+    if (n === null || n === undefined || isNaN(n)) n = 0;
+    const abs = Math.abs(n);
+    const sign = n < 0 ? "-" : "";
+    if (opts.compact && abs >= 1_000_000) {
+      return `${sign}S$${(abs / 1_000_000).toFixed(abs >= 10_000_000 ? 1 : 2)}M`;
+    }
+    if (opts.compact && abs >= 1_000) {
+      return `${sign}S$${(abs / 1_000).toFixed(abs >= 10_000 ? 0 : 1)}k`;
+    }
+    return `${sign}S$${abs.toLocaleString("en-SG", {
+      maximumFractionDigits: opts.decimals ?? 0,
+    })}`;
+  }
+
+  function fmtPct(n, decimals = 1) {
+    return `${(n * 100).toFixed(decimals)}%`;
+  }
+
+  // ----- Tier definitions -----
+  // Each expense item carries flags { lean, regular, fat } scaling 0..1
+  // Lean = essentials only; Regular = essentials + most flex; Fat = everything
+  const TIER_DEFAULTS = {
+    // fixed essentials — full weight in all tiers
+    housing: { lean: 1, regular: 1, fat: 1, group: "fixed" },
+    utilities: { lean: 1, regular: 1, fat: 1, group: "fixed" },
+    insurance: { lean: 1, regular: 1, fat: 1, group: "fixed" },
+    school: { lean: 1, regular: 1, fat: 1, group: "fixed" },
+    childcare: { lean: 1, regular: 1, fat: 1, group: "fixed" },
+    helper: { lean: 0, regular: 1, fat: 1, group: "fixed" }, // lean drops helper
+    parents: { lean: 1, regular: 1, fat: 1, group: "fixed" },
+    transport: { lean: 0.5, regular: 1, fat: 1, group: "fixed" }, // lean = MRT only
+    groceries: { lean: 0.7, regular: 1, fat: 1, group: "fixed" }, // cheaper basket
+
+    // flex — heavily reduced in lean
+    eatOut: { lean: 0, regular: 0.4, fat: 1, group: "flex" },
+    travel: { lean: 0, regular: 0.5, fat: 1, group: "flex" },
+    entertainment: { lean: 0.2, regular: 0.7, fat: 1, group: "flex" },
+    shopping: { lean: 0.2, regular: 0.6, fat: 1, group: "flex" },
+    other: { lean: 0.1, regular: 0.5, fat: 1, group: "flex" },
+
+    // risk buffers — partial in lean
+    healthSmall: { lean: 1, regular: 1, fat: 1, group: "risk" },
+    healthMajor: { lean: 0.5, regular: 1, fat: 1.5, group: "risk" }, // fat oversizes the buffer
+  };
+
+  function tieredMonthly(expenses, tier) {
+    let total = 0;
+    for (const k of Object.keys(expenses)) {
+      const def = TIER_DEFAULTS[k];
+      if (!def) continue;
+      total += (expenses[k] || 0) * def[tier];
+    }
+    return total;
+  }
+
+  function tieredBreakdown(expenses, tier) {
+    // returns array of { key, group, value }
+    const out = [];
+    for (const k of Object.keys(expenses)) {
+      const def = TIER_DEFAULTS[k];
+      if (!def) continue;
+      const v = (expenses[k] || 0) * def[tier];
+      if (v > 0) out.push({ key: k, group: def.group, value: v });
+    }
+    return out;
+  }
+
+  function groupTotals(expenses, tier) {
+    const totals = { fixed: 0, flex: 0, risk: 0 };
+    for (const k of Object.keys(expenses)) {
+      const def = TIER_DEFAULTS[k];
+      if (!def) continue;
+      totals[def.group] += (expenses[k] || 0) * def[tier];
+    }
+    return totals;
+  }
+
+  // ----- FIRE number -----
+  // FIRE number = annual expenses / SWR (nominal, today's dollars)
+  function fireNumber(monthlyExpenses, swr) {
+    return (monthlyExpenses * 12) / swr;
+  }
+
+  // ----- Years to FIRE -----
+  // Simulate net worth growth: invest savings monthly, returns compound, expenses inflate
+  // Stop when investable assets >= inflated FIRE target.
+  function yearsToFire({
+    startAssets,
+    monthlySavings,
+    salaryGrowth,
+    annualReturn,
+    inflation,
+    monthlyExpensesToday,
+    swr,
+    maxYears = 60,
+  }) {
+    let assets = startAssets;
+    let monthlyExp = monthlyExpensesToday;
+    let savings = monthlySavings;
+    const history = [{ year: 0, assets, target: fireNumber(monthlyExp, swr) }];
+
+    for (let y = 1; y <= maxYears; y++) {
+      // monthly compounding within the year
+      const monthlyReturn = Math.pow(1 + annualReturn, 1 / 12) - 1;
+      for (let m = 0; m < 12; m++) {
+        assets = assets * (1 + monthlyReturn) + savings;
+      }
+      // grow savings & inflate expenses for next year
+      savings = savings * (1 + salaryGrowth);
+      monthlyExp = monthlyExp * (1 + inflation);
+      const target = fireNumber(monthlyExp, swr);
+      history.push({ year: y, assets, target });
+      if (assets >= target) {
+        return { years: y, history, achieved: true };
+      }
+    }
+    return { years: null, history, achieved: false };
+  }
+
+  // ----- Sensitivity -----
+  // Vary annualReturn in steps, return years-to-FIRE
+  function sensitivity(params, returnDeltas = [-0.04, -0.02, 0, 0.02, 0.04]) {
+    return returnDeltas.map((d) => {
+      const r = Math.max(0, params.annualReturn + d);
+      const out = yearsToFire({ ...params, annualReturn: r });
+      return { delta: d, return: r, years: out.years, achieved: out.achieved };
+    });
+  }
+
+  // ----- Monte Carlo -----
+  // 1000 trials of 30-year retirement: starting from FIRE number, draw inflation-adjusted
+  // monthly expenses, returns drawn from N(meanReturn, returnStdev).
+  function monteCarlo({
+    startBalance,
+    monthlyExpensesToday,
+    meanReturn = 0.06,
+    returnStdev = 0.15,
+    inflationMean = 0.025,
+    inflationStdev = 0.015,
+    years = 30,
+    trials = 1000,
+  }) {
+    function randNorm() {
+      // Box–Muller
+      const u = 1 - Math.random();
+      const v = Math.random();
+      return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+    }
+
+    let successes = 0;
+    const finalBalances = [];
+    const trajectorySamples = []; // sample 50 trajectories for chart
+
+    for (let t = 0; t < trials; t++) {
+      let bal = startBalance;
+      let monthlyExp = monthlyExpensesToday;
+      const traj = [bal];
+      let failed = false;
+
+      for (let y = 0; y < years; y++) {
+        const yearReturn = meanReturn + returnStdev * randNorm();
+        const yearInflation = Math.max(-0.01, inflationMean + inflationStdev * randNorm());
+        const monthlyR = Math.pow(1 + Math.max(-0.5, yearReturn), 1 / 12) - 1;
+        for (let m = 0; m < 12; m++) {
+          bal = bal * (1 + monthlyR) - monthlyExp;
+          if (bal <= 0) {
+            bal = 0;
+            failed = true;
+            break;
+          }
+        }
+        monthlyExp *= 1 + yearInflation;
+        traj.push(bal);
+        if (failed) break;
+      }
+      if (!failed) successes++;
+      finalBalances.push(bal);
+      if (t < 50) trajectorySamples.push(traj);
+    }
+
+    finalBalances.sort((a, b) => a - b);
+    return {
+      successRate: successes / trials,
+      median: finalBalances[Math.floor(trials / 2)],
+      p10: finalBalances[Math.floor(trials * 0.1)],
+      p90: finalBalances[Math.floor(trials * 0.9)],
+      trajectories: trajectorySamples,
+      trials,
+    };
+  }
+
+  // ----- Sample personas -----
+  const PERSONAS = {
+    family: {
+      name: "Family of 4",
+      // Income (monthly)
+      salaryYou: 9000,
+      salaryPartner: 7000,
+      bonus: 30000, // annual
+      rentalIncome: 0,
+      sideHustle: 500,
+      cpfAuto: true,
+      annualReturn: 0.06,
+      salaryGrowth: 0.03,
+      // Assets
+      cashSavings: 80000,
+      investmentPortfolio: 220000,
+      cpfBalance: 280000,
+      propertyValue: 1100000,
+      propertyLoan: 600000,
+      otherAssets: 30000,
+      // Expenses
+      expenses: {
+        housing: 3200,
+        utilities: 350,
+        groceries: 1100,
+        eatOut: 900,
+        transport: 900,
+        insurance: 1200,
+        school: 1500,
+        childcare: 600,
+        helper: 950,
+        parents: 800,
+        entertainment: 300,
+        travel: 1200,
+        shopping: 500,
+        healthSmall: 250,
+        healthMajor: 400,
+        other: 300,
+      },
+      // Lifestyle
+      inflation: 0.035,
+      swr: 0.035,
+      currentAge: 38,
+      retireAge: 55,
+    },
+    couple: {
+      name: "Couple, no kids",
+      salaryYou: 8500,
+      salaryPartner: 7500,
+      bonus: 25000,
+      rentalIncome: 0,
+      sideHustle: 0,
+      cpfAuto: true,
+      annualReturn: 0.06,
+      salaryGrowth: 0.04,
+      cashSavings: 60000,
+      investmentPortfolio: 180000,
+      cpfBalance: 200000,
+      propertyValue: 850000,
+      propertyLoan: 500000,
+      otherAssets: 20000,
+      expenses: {
+        housing: 2400,
+        utilities: 250,
+        groceries: 700,
+        eatOut: 800,
+        transport: 700,
+        insurance: 700,
+        school: 0,
+        childcare: 0,
+        helper: 0,
+        parents: 1000,
+        entertainment: 400,
+        travel: 1500,
+        shopping: 600,
+        healthSmall: 200,
+        healthMajor: 300,
+        other: 250,
+      },
+      inflation: 0.035,
+      swr: 0.04,
+      currentAge: 32,
+      retireAge: 50,
+    },
+    single: {
+      name: "Single professional",
+      salaryYou: 7500,
+      salaryPartner: 0,
+      bonus: 18000,
+      rentalIncome: 0,
+      sideHustle: 800,
+      cpfAuto: true,
+      annualReturn: 0.07,
+      salaryGrowth: 0.05,
+      cashSavings: 35000,
+      investmentPortfolio: 90000,
+      cpfBalance: 90000,
+      propertyValue: 0,
+      propertyLoan: 0,
+      otherAssets: 10000,
+      expenses: {
+        housing: 1800,
+        utilities: 150,
+        groceries: 350,
+        eatOut: 600,
+        transport: 250,
+        insurance: 350,
+        school: 0,
+        childcare: 0,
+        helper: 0,
+        parents: 600,
+        entertainment: 300,
+        travel: 800,
+        shopping: 400,
+        healthSmall: 150,
+        healthMajor: 200,
+        other: 200,
+      },
+      inflation: 0.03,
+      swr: 0.04,
+      currentAge: 29,
+      retireAge: 45,
+    },
+  };
+
+  window.FIRE = {
+    fmtMoney,
+    fmtPct,
+    TIER_DEFAULTS,
+    tieredMonthly,
+    tieredBreakdown,
+    groupTotals,
+    fireNumber,
+    yearsToFire,
+    sensitivity,
+    monteCarlo,
+    PERSONAS,
+  };
+})();
+
+  </script>
+  <script type="text/babel">
+/* global React */
+// Bilingual strings — EN / 中文
+const I18N = {
+  en: {
+    appName: "Singapore FIRE Calculator",
+    tagline: "Plan your path to Financial Independence in Singapore.",
+    subtitle: "Built for SG households — CPF, HDB, helpers, kids and all.",
+    langToggle: "中文",
+
+    // Steps
+    stepIncome: "Income",
+    stepAssets: "Assets",
+    stepExpenses: "Expenses",
+    stepLifestyle: "Lifestyle & Risk",
+    stepResult: "Your FIRE Number",
+
+    // Nav
+    next: "Next",
+    back: "Back",
+    seeResult: "See my FIRE number",
+    startOver: "Edit my numbers",
+    download: "Save plan",
+
+    // Persona
+    persona: "Try a sample household",
+    personaFamily: "Family of 4 (HDB, helper)",
+    personaCouple: "Couple, no kids",
+    personaSingle: "Single professional",
+    personaBlank: "Start fresh",
+
+    // Income step
+    incomeTitle: "Tell us about your household income",
+    incomeIntro: "Monthly figures, after CPF & taxes where applicable. Bonuses are spread across the year.",
+    salaryYou: "Your monthly salary (take-home)",
+    salaryPartner: "Partner's monthly salary",
+    bonus: "Annual bonus / variable pay",
+    rentalIncome: "Rental income (monthly)",
+    sideHustle: "Freelance / side income (monthly)",
+    cpfAuto: "Auto-include CPF contributions",
+    cpfAutoHint: "We'll add ~20% employee + ~17% employer to your CPF balance over time.",
+    investReturns: "Expected investment returns (yearly)",
+    salaryGrowth: "Annual salary growth",
+    monthlyTotal: "Total monthly household income",
+
+    // Assets step
+    assetsTitle: "What's in your stash today?",
+    assetsIntro: "Liquid assets fund your retirement. Property is shown but excluded from the FIRE number unless rented.",
+    cashSavings: "Cash & savings",
+    investmentPortfolio: "Investments (stocks / ETFs / bonds)",
+    cpfBalance: "CPF balance (OA + SA + MA)",
+    propertyValue: "Property value (your home)",
+    propertyLoan: "Outstanding home loan",
+    otherAssets: "Other assets (gold, crypto, etc.)",
+    netLiquid: "Net liquid assets",
+    netWorth: "Total net worth",
+
+    // Expenses step
+    expensesTitle: "Where does the money go?",
+    expensesIntro: "Group your monthly costs. Toggle items on/off to see how each tier is sized.",
+
+    catFixed: "Fixed essentials",
+    catFlex: "Flexible lifestyle",
+    catRisk: "Risk & buffers",
+
+    expHousing: "Mortgage / rent",
+    expUtilities: "Utilities & internet",
+    expGroceries: "Groceries",
+    expEatOut: "Eating out",
+    expTransport: "Transport (car, ERP, MRT)",
+    expInsurance: "Insurance premiums",
+    expSchool: "School fees & enrichment",
+    expChildcare: "Childcare",
+    expHelper: "Helper salary + levy",
+    expParents: "Parents allowance",
+    expEntertainment: "Entertainment & subscriptions",
+    expTravel: "Travel (yearly ÷ 12)",
+    expShopping: "Shopping & personal",
+    expHealthSmall: "Routine healthcare",
+    expHealthMajor: "Major-illness buffer",
+    expOther: "Other discretionary",
+
+    monthly: "/ mo",
+    yearly: "/ yr",
+    perMonth: "per month",
+
+    // Lifestyle / Risk
+    lifestyleTitle: "Inflation, returns, and your safety margin",
+    inflationLabel: "Annual inflation (Singapore)",
+    inflationHint: "SG averaged ~4–5% last 3 years. Long-term ~2.5%. Pick what feels right.",
+    inflationPreset: "Use historical preset",
+    returnsLabel: "Long-run portfolio return",
+    sworLabel: "Safe withdrawal rate",
+    sworHint: "4% is the textbook rule. Singapore's recent inflation makes 3.0–3.5% safer; 4.5%+ if you're aggressive.",
+    currentAge: "Your current age",
+    retireAge: "Target retirement age",
+
+    // Result
+    resultTitle: "Your three FIRE numbers",
+    resultIntro: "These are the lump sums that, withdrawn at your safe rate, would fund each lifestyle indefinitely.",
+    leanFire: "Lean FIRE",
+    leanDesc: "Bare essentials only. Roof, food, insurance, kids' basics. No travel, no eating out.",
+    regularFire: "Regular FIRE",
+    regularDesc: "Comfortable but mindful. Modest travel, occasional dining out, normal lifestyle.",
+    fatFire: "Fat FIRE",
+    fatDesc: "Live well. Annual holidays, helper kept, hobbies, healthcare buffer fully funded.",
+
+    targetNumber: "FIRE number",
+    monthlyDraw: "Monthly draw",
+    yearsToFire: "Years to reach",
+    yearsAway: "years",
+    alreadyThere: "You're there",
+
+    onTrack: "On track",
+    behind: "Behind plan",
+    closeToTarget: "Almost there",
+
+    // Charts
+    chartProjection: "Net worth projection",
+    chartProjectionSub: "Today through your target retirement age, factoring inflation & returns.",
+    chartCashflow: "Monthly cash flow",
+    chartCashflowSub: "Where every dollar of household income goes.",
+    chartBreakdown: "Expense breakdown",
+    chartBreakdownSub: "Currently selected tier.",
+    chartTimeline: "Years to each FIRE tier",
+    chartSensitivity: "What if returns drop?",
+    chartSensitivitySub: "Years-to-FIRE under different market scenarios.",
+    chartMonteCarlo: "Probability of success",
+    chartMonteCarloSub: "1,000 simulated 30-year retirements with random returns and inflation.",
+    successRate: "success rate",
+    runSim: "Re-run simulation",
+
+    // Cashflow waterfall
+    flowIncome: "Income",
+    flowFixed: "Fixed costs",
+    flowFlex: "Lifestyle",
+    flowBuffer: "Buffers",
+    flowSavings: "Savings",
+
+    // Footer
+    note: "This is a planning tool, not financial advice. Numbers in SGD.",
+  },
+  zh: {
+    appName: "新加坡 FIRE 计算器",
+    tagline: "规划你在新加坡通往财务自由之路。",
+    subtitle: "为新加坡家庭设计 — CPF、HDB、女佣、孩子全都考虑进去。",
+    langToggle: "EN",
+
+    stepIncome: "收入",
+    stepAssets: "资产",
+    stepExpenses: "支出",
+    stepLifestyle: "生活与风险",
+    stepResult: "你的 FIRE 数字",
+
+    next: "下一步",
+    back: "返回",
+    seeResult: "看看我的 FIRE 数字",
+    startOver: "修改数据",
+    download: "保存计划",
+
+    persona: "试试样本家庭",
+    personaFamily: "四口之家（HDB、女佣）",
+    personaCouple: "夫妻、无孩",
+    personaSingle: "单身专业人士",
+    personaBlank: "从头开始",
+
+    incomeTitle: "告诉我们你的家庭收入",
+    incomeIntro: "月度数字，CPF 与税后（如适用）。年终奖按月平摊。",
+    salaryYou: "你的月薪（到手）",
+    salaryPartner: "伴侣月薪",
+    bonus: "年终奖 / 浮动收入",
+    rentalIncome: "租金收入（每月）",
+    sideHustle: "自由职业 / 副业（每月）",
+    cpfAuto: "自动计入 CPF 缴款",
+    cpfAutoHint: "我们会把员工 ~20% + 雇主 ~17% 计入你的 CPF 余额。",
+    investReturns: "预期年化投资回报",
+    salaryGrowth: "年度加薪",
+    monthlyTotal: "家庭月收入合计",
+
+    assetsTitle: "你目前的家底",
+    assetsIntro: "流动资产用于退休。房产显示出来但不计入 FIRE 数字（除非出租）。",
+    cashSavings: "现金及存款",
+    investmentPortfolio: "投资组合（股票 / ETF / 债券）",
+    cpfBalance: "CPF 余额（OA + SA + MA）",
+    propertyValue: "房产价值（自住）",
+    propertyLoan: "未还房贷",
+    otherAssets: "其他资产（黄金、加密货币等）",
+    netLiquid: "净流动资产",
+    netWorth: "净资产合计",
+
+    expensesTitle: "钱花到哪里去了？",
+    expensesIntro: "把每月开销分类。开关项目即可看到每档 FIRE 数字如何变化。",
+
+    catFixed: "固定必需",
+    catFlex: "弹性生活",
+    catRisk: "风险与缓冲",
+
+    expHousing: "房贷 / 房租",
+    expUtilities: "水电网",
+    expGroceries: "买菜",
+    expEatOut: "外食",
+    expTransport: "交通（车、ERP、地铁）",
+    expInsurance: "保险费",
+    expSchool: "学费及补习",
+    expChildcare: "幼托",
+    expHelper: "女佣工资 + 政府税",
+    expParents: "孝亲费",
+    expEntertainment: "娱乐与订阅",
+    expTravel: "旅游（年÷12）",
+    expShopping: "购物及个人",
+    expHealthSmall: "日常医疗",
+    expHealthMajor: "重病缓冲",
+    expOther: "其他自由支配",
+
+    monthly: " / 月",
+    yearly: " / 年",
+    perMonth: "每月",
+
+    lifestyleTitle: "通胀、回报与安全边际",
+    inflationLabel: "新加坡年通胀率",
+    inflationHint: "新加坡近三年平均 ~4–5%，长期 ~2.5%。选你觉得合理的。",
+    inflationPreset: "使用历史预设",
+    returnsLabel: "长期投资组合回报率",
+    sworLabel: "安全提取率",
+    sworHint: "4% 是教科书规则。新加坡近年通胀偏高，3.0–3.5% 更安全；激进型可用 4.5%+。",
+    currentAge: "目前年龄",
+    retireAge: "目标退休年龄",
+
+    resultTitle: "你的三档 FIRE 数字",
+    resultIntro: "按你的安全提取率提款，这些一次性金额能永久支撑各档生活方式。",
+    leanFire: "Lean FIRE（最低）",
+    leanDesc: "只保留必需。住、吃、保险、孩子基本开销。不旅游、不外食。",
+    regularFire: "Regular FIRE（中等）",
+    regularDesc: "舒适但克制。少量旅游、偶尔外食、正常生活。",
+    fatFire: "Fat FIRE（高级）",
+    fatDesc: "活得好。每年度假、女佣继续、爱好满足、医疗缓冲到位。",
+
+    targetNumber: "FIRE 目标",
+    monthlyDraw: "月可提取",
+    yearsToFire: "还需",
+    yearsAway: "年",
+    alreadyThere: "已达成",
+
+    onTrack: "进度良好",
+    behind: "进度落后",
+    closeToTarget: "即将达成",
+
+    chartProjection: "净资产走势",
+    chartProjectionSub: "从今天到目标退休年龄，已计入通胀与回报。",
+    chartCashflow: "每月现金流",
+    chartCashflowSub: "家庭收入的每一块钱去了哪里。",
+    chartBreakdown: "支出分布",
+    chartBreakdownSub: "当前选中的档位。",
+    chartTimeline: "达成各档 FIRE 所需年数",
+    chartSensitivity: "如果回报下降会怎样？",
+    chartSensitivitySub: "不同市场情景下达成 FIRE 所需年数。",
+    chartMonteCarlo: "成功概率",
+    chartMonteCarloSub: "用随机回报与通胀模拟 1000 次 30 年退休。",
+    successRate: "成功率",
+    runSim: "重新模拟",
+
+    flowIncome: "收入",
+    flowFixed: "固定支出",
+    flowFlex: "生活支出",
+    flowBuffer: "缓冲",
+    flowSavings: "存款",
+
+    note: "本工具仅供规划参考，不构成财务建议。币种为新币 SGD。",
+  },
+};
+
+window.I18N = I18N;
+
+  </script>
+  <script type="text/babel">
+/* global React */
+const { useState, useMemo, useEffect, useRef } = React;
+
+// ============================================================
+// Donut chart for expense breakdown
+// ============================================================
+function ExpenseDonut({ breakdown, t, lang }) {
+  const labels = {
+    housing: { en: "Mortgage / rent", zh: "房贷 / 房租", color: "#0A0D11" },
+    utilities: { en: "Utilities", zh: "水电网", color: "#404B5A" },
+    groceries: { en: "Groceries", zh: "买菜", color: "#606E80" },
+    eatOut: { en: "Eating out", zh: "外食", color: "#FF902E" },
+    transport: { en: "Transport", zh: "交通", color: "#929FB1" },
+    insurance: { en: "Insurance", zh: "保险", color: "#3765F6" },
+    school: { en: "School", zh: "学费", color: "#244FD4" },
+    childcare: { en: "Childcare", zh: "幼托", color: "#658AFF" },
+    helper: { en: "Helper", zh: "女佣", color: "#92ACFF" },
+    parents: { en: "Parents", zh: "孝亲", color: "#5CDF78" },
+    entertainment: { en: "Entertainment", zh: "娱乐", color: "#F07000" },
+    travel: { en: "Travel", zh: "旅游", color: "#FF5252" },
+    shopping: { en: "Shopping", zh: "购物", color: "#C32B2B" },
+    healthSmall: { en: "Routine health", zh: "日常医疗", color: "#2B873F" },
+    healthMajor: { en: "Major-illness buffer", zh: "重病缓冲", color: "#1E6A2F" },
+    other: { en: "Other", zh: "其他", color: "#B0BECB" },
+  };
+
+  const segments = breakdown
+    .filter((b) => b.value > 0)
+    .map((b) => ({ ...b, color: labels[b.key]?.color || "#929FB1", label: labels[b.key]?.[lang] || b.key }))
+    .sort((a, b) => b.value - a.value);
+
+  const total = segments.reduce((a, s) => a + s.value, 0);
+  const size = 220;
+  const thickness = 28;
+  const r = size / 2 - thickness / 2;
+  const c = 2 * Math.PI * r;
+  let offset = 0;
+
+  return (
+    <div style={{ display: "flex", gap: 32, alignItems: "center", flexWrap: "wrap" }}>
+      <div style={{ position: "relative", width: size, height: size, flexShrink: 0 }}>
+        <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }}>
+          <circle cx={size / 2} cy={size / 2} r={r} stroke="var(--gray-20)" strokeWidth={thickness} fill="none" />
+          {segments.map((s, i) => {
+            const frac = s.value / (total || 1);
+            const dash = frac * c;
+            const el = (
+              <circle
+                key={i}
+                cx={size / 2}
+                cy={size / 2}
+                r={r}
+                stroke={s.color}
+                strokeWidth={thickness}
+                fill="none"
+                strokeDasharray={`${dash} ${c - dash}`}
+                strokeDashoffset={-offset}
+                strokeLinecap="butt"
+              />
+            );
+            offset += dash;
+            return el;
+          })}
+        </svg>
+        <div
+          style={{
+            position: "absolute", inset: 0, display: "flex", flexDirection: "column",
+            alignItems: "center", justifyContent: "center", textAlign: "center",
+          }}
+        >
+          <div style={{ fontSize: 11, color: "var(--fg-muted)", fontWeight: 600, letterSpacing: 0.5, textTransform: "uppercase" }}>
+            {lang === "zh" ? "每月" : "monthly"}
+          </div>
+          <div style={{ fontSize: 26, fontWeight: 800, letterSpacing: "-1px", marginTop: 2 }}>
+            {window.FIRE.fmtMoney(total, { compact: true })}
+          </div>
+        </div>
+      </div>
+
+      <div style={{ flex: 1, minWidth: 220, display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px 16px" }}>
+        {segments.map((s, i) => (
+          <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+            <span style={{ width: 10, height: 10, borderRadius: 3, background: s.color, flexShrink: 0 }} />
+            <span style={{ color: "var(--fg-default)", flex: 1, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+              {s.label}
+            </span>
+            <span style={{ color: "var(--fg-muted)", fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>
+              {Math.round((s.value / total) * 100)}%
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// Net worth projection — line chart with target line
+// ============================================================
+function ProjectionChart({ history, target, currentAge, retireAge, lang }) {
+  const W = 720, H = 280, pad = { l: 56, r: 16, t: 16, b: 32 };
+  const innerW = W - pad.l - pad.r;
+  const innerH = H - pad.t - pad.b;
+
+  const maxY = Math.max(...history.map((h) => Math.max(h.assets, h.target))) * 1.05;
+  const xScale = (i) => pad.l + (i / (history.length - 1)) * innerW;
+  const yScale = (v) => pad.t + innerH - (v / maxY) * innerH;
+
+  const assetsPath = history.map((h, i) => `${i === 0 ? "M" : "L"}${xScale(i)},${yScale(h.assets)}`).join(" ");
+  const areaPath = `${assetsPath} L${xScale(history.length - 1)},${pad.t + innerH} L${pad.l},${pad.t + innerH} Z`;
+  const targetPath = history.map((h, i) => `${i === 0 ? "M" : "L"}${xScale(i)},${yScale(h.target)}`).join(" ");
+
+  // Find crossover point (years to fire)
+  const crossIdx = history.findIndex((h) => h.assets >= h.target);
+
+  // Y-axis ticks
+  const ticks = 4;
+  const tickVals = Array.from({ length: ticks + 1 }, (_, i) => (maxY * i) / ticks);
+
+  // X-axis age labels — every 5 years
+  const xLabels = history.filter((_, i) => i % 5 === 0 || i === history.length - 1);
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", display: "block" }}>
+      <defs>
+        <linearGradient id="assetsGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#70FC8E" stopOpacity="0.45" />
+          <stop offset="100%" stopColor="#70FC8E" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+
+      {/* gridlines */}
+      {tickVals.map((v, i) => (
+        <g key={i}>
+          <line
+            x1={pad.l} x2={W - pad.r}
+            y1={yScale(v)} y2={yScale(v)}
+            stroke="var(--gray-20)" strokeWidth="1"
+          />
+          <text
+            x={pad.l - 8} y={yScale(v) + 4}
+            textAnchor="end" fontSize="11" fill="var(--fg-muted)"
+            fontFamily="var(--font-text)"
+          >
+            {window.FIRE.fmtMoney(v, { compact: true })}
+          </text>
+        </g>
+      ))}
+
+      {/* x labels (age) */}
+      {xLabels.map((h, i) => (
+        <text
+          key={i}
+          x={xScale(history.indexOf(h))}
+          y={H - 10}
+          textAnchor="middle"
+          fontSize="11"
+          fill="var(--fg-muted)"
+          fontFamily="var(--font-text)"
+        >
+          {currentAge + h.year}
+        </text>
+      ))}
+
+      {/* area + line */}
+      <path d={areaPath} fill="url(#assetsGrad)" />
+      <path d={assetsPath} fill="none" stroke="#2B873F" strokeWidth="2.5" strokeLinejoin="round" />
+
+      {/* target line (dashed) */}
+      <path d={targetPath} fill="none" stroke="#3765F6" strokeWidth="1.75" strokeDasharray="5 4" />
+
+      {/* crossover marker */}
+      {crossIdx > 0 && (
+        <g>
+          <line
+            x1={xScale(crossIdx)} x2={xScale(crossIdx)}
+            y1={pad.t} y2={pad.t + innerH}
+            stroke="#0A0D11" strokeWidth="1" strokeDasharray="2 3"
+          />
+          <circle cx={xScale(crossIdx)} cy={yScale(history[crossIdx].assets)} r="6" fill="#70FC8E" stroke="#0A0D11" strokeWidth="2" />
+          <rect x={xScale(crossIdx) - 36} y={pad.t + 4} width="72" height="22" rx="11" fill="#0A0D11" />
+          <text x={xScale(crossIdx)} y={pad.t + 19} textAnchor="middle" fill="#70FC8E" fontSize="11" fontWeight="700">
+            {lang === "zh" ? `${currentAge + crossIdx} 岁` : `Age ${currentAge + crossIdx}`}
+          </text>
+        </g>
+      )}
+
+      {/* legend */}
+      <g transform={`translate(${pad.l}, ${pad.t})`}>
+        <rect x="0" y="-2" width="11" height="11" rx="2" fill="#2B873F" />
+        <text x="16" y="8" fontSize="11" fill="var(--fg-default)" fontWeight="600">
+          {lang === "zh" ? "你的净流动资产" : "Your investable assets"}
+        </text>
+        <line x1="160" y1="3" x2="180" y2="3" stroke="#3765F6" strokeWidth="2" strokeDasharray="4 3" />
+        <text x="186" y="8" fontSize="11" fill="var(--fg-default)" fontWeight="600">
+          {lang === "zh" ? "FIRE 目标（含通胀）" : "FIRE target (inflated)"}
+        </text>
+      </g>
+    </svg>
+  );
+}
+
+// ============================================================
+// Cash-flow waterfall
+// ============================================================
+function CashflowWaterfall({ income, fixed, flex, risk, savings, t, lang }) {
+  const W = 720, H = 220, pad = { l: 16, r: 16, t: 28, b: 40 };
+  const innerW = W - pad.l - pad.r;
+  const innerH = H - pad.t - pad.b;
+  const total = income;
+
+  const bars = [
+    { label: t("flowIncome"), value: income, type: "in", color: "#70FC8E", running: income },
+    { label: t("flowFixed"), value: -fixed, type: "out", color: "#0A0D11", running: income - fixed },
+    { label: t("flowFlex"), value: -flex, type: "out", color: "#404B5A", running: income - fixed - flex },
+    { label: t("flowBuffer"), value: -risk, type: "out", color: "#929FB1", running: income - fixed - flex - risk },
+    { label: t("flowSavings"), value: savings, type: "result", color: "#3765F6", running: savings },
+  ];
+
+  const maxV = total * 1.1;
+  const bw = innerW / bars.length - 16;
+  const yScale = (v) => pad.t + innerH - (v / maxV) * innerH;
+  const yZero = pad.t + innerH;
+
+  let runner = 0;
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", display: "block" }}>
+      {bars.map((b, i) => {
+        const x = pad.l + i * (innerW / bars.length) + 8;
+        let yTop, h;
+        if (b.type === "in" || b.type === "result") {
+          yTop = yScale(b.value);
+          h = yZero - yTop;
+        } else {
+          // outflow: from runner down by |value|
+          const top = runner;
+          const bottom = runner + b.value; // value negative
+          yTop = yScale(top);
+          h = yScale(bottom) - yTop;
+        }
+        const prevRunner = runner;
+        if (b.type === "in") runner = b.value;
+        else if (b.type === "out") runner = runner + b.value;
+
+        return (
+          <g key={i}>
+            <rect x={x} y={yTop} width={bw} height={Math.max(h, 2)} rx="6" fill={b.color} />
+            <text x={x + bw / 2} y={yTop - 8} textAnchor="middle" fontSize="12" fontWeight="700" fill="var(--fg-default)">
+              {window.FIRE.fmtMoney(Math.abs(b.value), { compact: true })}
+            </text>
+            <text x={x + bw / 2} y={H - 18} textAnchor="middle" fontSize="11" fill="var(--fg-muted)" fontWeight="600">
+              {b.label}
+            </text>
+            {/* connector dotted line */}
+            {i < bars.length - 1 && b.type !== "result" && (
+              <line
+                x1={x + bw} x2={x + bw + 16}
+                y1={b.type === "in" ? yScale(b.value) : yScale(prevRunner + b.value)}
+                y2={b.type === "in" ? yScale(b.value) : yScale(prevRunner + b.value)}
+                stroke="var(--gray-30)" strokeWidth="1" strokeDasharray="2 3"
+              />
+            )}
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+// ============================================================
+// Years-to-FIRE timeline (3 tiers)
+// ============================================================
+function FireTimeline({ tiers, currentAge, retireAge, t, lang }) {
+  // tiers: [{ name, years, color }]
+  const maxYears = Math.max(...tiers.map((x) => x.years || 60), retireAge - currentAge, 30);
+  const W = 720, H = 200, pad = { l: 90, r: 40, t: 20, b: 40 };
+  const innerW = W - pad.l - pad.r;
+  const rowH = (H - pad.t - pad.b) / tiers.length;
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", display: "block" }}>
+      {/* x ticks every 5 years */}
+      {Array.from({ length: Math.floor(maxYears / 5) + 1 }, (_, i) => i * 5).map((yr) => {
+        const x = pad.l + (yr / maxYears) * innerW;
+        return (
+          <g key={yr}>
+            <line x1={x} y1={pad.t} x2={x} y2={H - pad.b + 4} stroke="var(--gray-20)" strokeWidth="1" />
+            <text x={x} y={H - pad.b + 18} textAnchor="middle" fontSize="11" fill="var(--fg-muted)">
+              {currentAge + yr}
+            </text>
+          </g>
+        );
+      })}
+
+      {/* target retirement line */}
+      <g>
+        <line
+          x1={pad.l + ((retireAge - currentAge) / maxYears) * innerW}
+          x2={pad.l + ((retireAge - currentAge) / maxYears) * innerW}
+          y1={pad.t - 8} y2={H - pad.b + 4}
+          stroke="#3765F6" strokeWidth="1.5" strokeDasharray="4 3"
+        />
+        <text
+          x={pad.l + ((retireAge - currentAge) / maxYears) * innerW}
+          y={pad.t - 12}
+          textAnchor="middle" fontSize="10" fontWeight="700" fill="#3765F6"
+        >
+          {lang === "zh" ? "目标" : "Goal"}
+        </text>
+      </g>
+
+      {tiers.map((tier, i) => {
+        const y = pad.t + i * rowH + rowH / 2;
+        const yrs = tier.years;
+        const x = yrs == null ? pad.l + innerW : pad.l + (yrs / maxYears) * innerW;
+        const onTrack = yrs != null && currentAge + yrs <= retireAge;
+        return (
+          <g key={i}>
+            <text x={pad.l - 12} y={y + 4} textAnchor="end" fontSize="13" fontWeight="700" fill="var(--fg-default)">
+              {tier.name}
+            </text>
+            {/* track */}
+            <rect x={pad.l} y={y - 6} width={innerW} height="12" rx="6" fill="var(--gray-10)" />
+            {/* bar */}
+            <rect x={pad.l} y={y - 6} width={Math.max(0, x - pad.l)} height="12" rx="6" fill={tier.color} />
+            {/* end marker */}
+            <circle cx={x} cy={y} r="8" fill="#0A0D11" />
+            <text x={x} y={y + 4} textAnchor="middle" fontSize="10" fontWeight="700" fill="#fff">
+              {yrs == null ? "30+" : yrs}
+            </text>
+            {/* label */}
+            <text x={x + 14} y={y + 4} fontSize="11" fill={onTrack ? "#2B873F" : "#C32B2B"} fontWeight="700">
+              {yrs == null ? (lang === "zh" ? "30+ 年" : "30+ yrs") :
+                lang === "zh" ? `${yrs} 年 · ${currentAge + yrs} 岁` : `${yrs}y · age ${currentAge + yrs}`}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+// ============================================================
+// Sensitivity — bar chart of years vs return scenarios
+// ============================================================
+function SensitivityChart({ scenarios, lang }) {
+  const W = 720, H = 220, pad = { l: 56, r: 16, t: 24, b: 56 };
+  const innerW = W - pad.l - pad.r;
+  const innerH = H - pad.t - pad.b;
+  const maxYears = Math.max(...scenarios.map((s) => s.years || 60));
+  const bw = innerW / scenarios.length - 16;
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", display: "block" }}>
+      {/* gridlines */}
+      {[0, 0.25, 0.5, 0.75, 1].map((f, i) => {
+        const v = Math.round(maxYears * f);
+        const y = pad.t + innerH - f * innerH;
+        return (
+          <g key={i}>
+            <line x1={pad.l} x2={W - pad.r} y1={y} y2={y} stroke="var(--gray-20)" />
+            <text x={pad.l - 8} y={y + 4} textAnchor="end" fontSize="11" fill="var(--fg-muted)">{v}</text>
+          </g>
+        );
+      })}
+
+      {scenarios.map((s, i) => {
+        const x = pad.l + i * (innerW / scenarios.length) + 8;
+        const yrs = s.years || maxYears;
+        const h = (yrs / maxYears) * innerH;
+        const y = pad.t + innerH - h;
+        const isBase = Math.abs(s.delta) < 0.001;
+        const color = s.delta > 0 ? "#70FC8E" : s.delta < 0 ? "#FF902E" : "#0A0D11";
+        return (
+          <g key={i}>
+            <rect x={x} y={y} width={bw} height={h} rx="8" fill={color} />
+            <text x={x + bw / 2} y={y - 8} textAnchor="middle" fontSize="12" fontWeight="700" fill="var(--fg-default)">
+              {s.years == null ? "30+" : `${s.years}y`}
+            </text>
+            <text x={x + bw / 2} y={H - 28} textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--fg-default)">
+              {(s.return * 100).toFixed(1)}%
+            </text>
+            <text x={x + bw / 2} y={H - 12} textAnchor="middle" fontSize="10" fill="var(--fg-muted)">
+              {isBase ? (lang === "zh" ? "你的预期" : "Your plan")
+                : s.delta > 0 ? (lang === "zh" ? "牛市" : "Bull")
+                : (lang === "zh" ? "熊市" : "Bear")}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+// ============================================================
+// Monte Carlo — scatter of trajectories + success rate dial
+// ============================================================
+function MonteCarloChart({ result, years, lang }) {
+  const W = 720, H = 260, pad = { l: 56, r: 16, t: 16, b: 32 };
+  const innerW = W - pad.l - pad.r;
+  const innerH = H - pad.t - pad.b;
+
+  const allMax = Math.max(
+    ...result.trajectories.flat(),
+    1
+  );
+  const xScale = (i) => pad.l + (i / years) * innerW;
+  const yScale = (v) => pad.t + innerH - (v / allMax) * innerH;
+
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "1fr 200px", gap: 24, alignItems: "center" }}>
+      <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", display: "block" }}>
+        {/* gridlines */}
+        {[0, 0.25, 0.5, 0.75, 1].map((f, i) => {
+          const v = allMax * f;
+          const y = pad.t + innerH - f * innerH;
+          return (
+            <g key={i}>
+              <line x1={pad.l} x2={W - pad.r} y1={y} y2={y} stroke="var(--gray-20)" />
+              <text x={pad.l - 8} y={y + 4} textAnchor="end" fontSize="11" fill="var(--fg-muted)">
+                {window.FIRE.fmtMoney(v, { compact: true })}
+              </text>
+            </g>
+          );
+        })}
+        {/* x labels */}
+        {[0, 5, 10, 15, 20, 25, 30].filter((y) => y <= years).map((y) => (
+          <text key={y} x={xScale(y)} y={H - 10} textAnchor="middle" fontSize="11" fill="var(--fg-muted)">
+            {lang === "zh" ? `${y} 年` : `Yr ${y}`}
+          </text>
+        ))}
+
+        {/* trajectories */}
+        {result.trajectories.map((traj, ti) => {
+          const path = traj.map((v, i) => `${i === 0 ? "M" : "L"}${xScale(i)},${yScale(v)}`).join(" ");
+          const failed = traj[traj.length - 1] <= 0;
+          return (
+            <path
+              key={ti}
+              d={path}
+              fill="none"
+              stroke={failed ? "#FF5252" : "#70FC8E"}
+              strokeWidth="0.8"
+              opacity="0.4"
+            />
+          );
+        })}
+      </svg>
+
+      <div style={{ textAlign: "center" }}>
+        <div style={{ position: "relative", width: 160, height: 160, margin: "0 auto" }}>
+          <svg width="160" height="160" style={{ transform: "rotate(-90deg)" }}>
+            <circle cx="80" cy="80" r="68" stroke="var(--gray-20)" strokeWidth="14" fill="none" />
+            <circle
+              cx="80" cy="80" r="68"
+              stroke={result.successRate > 0.85 ? "#2B873F" : result.successRate > 0.65 ? "#F07000" : "#E53E3E"}
+              strokeWidth="14" fill="none"
+              strokeDasharray={`${result.successRate * 2 * Math.PI * 68} ${2 * Math.PI * 68}`}
+              strokeLinecap="round"
+            />
+          </svg>
+          <div style={{
+            position: "absolute", inset: 0, display: "flex", flexDirection: "column",
+            alignItems: "center", justifyContent: "center",
+          }}>
+            <div style={{ fontSize: 38, fontWeight: 800, letterSpacing: "-1.5px" }}>
+              {Math.round(result.successRate * 100)}%
+            </div>
+            <div style={{ fontSize: 10, color: "var(--fg-muted)", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.6 }}>
+              {lang === "zh" ? "成功率" : "success rate"}
+            </div>
+          </div>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--fg-muted)", marginTop: 8 }}>
+          {lang === "zh"
+            ? `1000 次模拟 · ${result.trials} 次完成`
+            : `${result.trials} simulations`}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+Object.assign(window, { ExpenseDonut, ProjectionChart, CashflowWaterfall, FireTimeline, SensitivityChart, MonteCarloChart });
+
+  </script>
+  <script type="text/babel">
+/* global React, FIRE */
+const { useState: useStateS, useMemo: useMemoS } = React;
+
+// =============== Common form atoms ===============
+function Field({ label, hint, children, suffix }) {
+  return (
+    <label style={{ display: "block", marginBottom: 16 }}>
+      <div style={{ fontSize: 13, fontWeight: 600, color: "var(--fg-default)", marginBottom: 6, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <span>{label}</span>
+        {suffix && <span style={{ fontSize: 12, color: "var(--fg-muted)", fontWeight: 500 }}>{suffix}</span>}
+      </div>
+      {children}
+      {hint && <div style={{ fontSize: 12, color: "var(--fg-muted)", marginTop: 6, lineHeight: 1.5 }}>{hint}</div>}
+    </label>
+  );
+}
+
+function MoneyInput({ value, onChange, prefix = "S$", placeholder = "0" }) {
+  return (
+    <div style={{ position: "relative" }}>
+      <span style={{
+        position: "absolute", left: 14, top: "50%", transform: "translateY(-50%)",
+        color: "var(--fg-muted)", fontSize: 14, fontWeight: 500, pointerEvents: "none",
+      }}>{prefix}</span>
+      <input
+        type="number"
+        value={value === 0 ? "" : value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(parseFloat(e.target.value) || 0)}
+        style={{
+          width: "100%", boxSizing: "border-box",
+          padding: "11px 14px 11px 40px",
+          border: "1px solid var(--border-muted-input)", borderRadius: 10,
+          fontSize: 15, fontWeight: 600, fontFamily: "var(--font-sans)",
+          background: "var(--bg-default)", color: "var(--fg-default)", outline: "none",
+          fontVariantNumeric: "tabular-nums",
+        }}
+        onFocus={(e) => { e.target.style.borderColor = "var(--secondary-50)"; e.target.style.boxShadow = "var(--focus-ring)"; }}
+        onBlur={(e) => { e.target.style.borderColor = "var(--border-muted-input)"; e.target.style.boxShadow = "none"; }}
+      />
+    </div>
+  );
+}
+
+function PctSlider({ value, onChange, min = 0, max = 0.1, step = 0.0025, label }) {
+  return (
+    <div>
+      <input
+        type="range"
+        min={min} max={max} step={step}
+        value={value}
+        onChange={(e) => onChange(parseFloat(e.target.value))}
+        style={{ width: "100%", accentColor: "#0A0D11" }}
+      />
+      <div style={{ display: "flex", justifyContent: "space-between", marginTop: 4, fontSize: 11, color: "var(--fg-muted)" }}>
+        <span>{(min * 100).toFixed(1)}%</span>
+        <span style={{ fontWeight: 700, color: "var(--fg-default)", fontSize: 14 }}>{(value * 100).toFixed(2)}%</span>
+        <span>{(max * 100).toFixed(1)}%</span>
+      </div>
+    </div>
+  );
+}
+
+function Toggle({ checked, onChange, label }) {
+  return (
+    <button
+      type="button"
+      onClick={() => onChange(!checked)}
+      style={{
+        display: "flex", alignItems: "center", gap: 10,
+        padding: "8px 12px", border: "1px solid var(--border-default)",
+        borderRadius: 9999, background: checked ? "var(--gray-100)" : "var(--bg-default)",
+        color: checked ? "#fff" : "var(--fg-default)", cursor: "pointer",
+        fontSize: 13, fontWeight: 600, fontFamily: "var(--font-sans)",
+      }}
+    >
+      <span style={{
+        width: 28, height: 16, borderRadius: 9999,
+        background: checked ? "#70FC8E" : "var(--gray-30)", position: "relative", transition: "background .2s",
+      }}>
+        <span style={{
+          position: "absolute", top: 2, left: checked ? 14 : 2,
+          width: 12, height: 12, borderRadius: 9999, background: "#fff",
+          transition: "left .2s",
+        }} />
+      </span>
+      {label}
+    </button>
+  );
+}
+
+// =============== Income step ===============
+function IncomeStep({ data, set, t, lang }) {
+  const totalMonthly =
+    (data.salaryYou || 0) +
+    (data.salaryPartner || 0) +
+    (data.bonus || 0) / 12 +
+    (data.rentalIncome || 0) +
+    (data.sideHustle || 0);
+
+  return (
+    <div>
+      <h2 style={{ fontFamily: "var(--font-display)", fontSize: 38, fontWeight: 800, letterSpacing: "-1.2px", marginBottom: 8 }}>
+        {t("incomeTitle")}
+      </h2>
+      <p style={{ color: "var(--fg-muted)", fontSize: 15, marginTop: 0, marginBottom: 32, maxWidth: 600 }}>{t("incomeIntro")}</p>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 20 }}>
+        <Field label={t("salaryYou")} suffix={t("monthly")}>
+          <MoneyInput value={data.salaryYou} onChange={(v) => set({ salaryYou: v })} />
+        </Field>
+        <Field label={t("salaryPartner")} suffix={t("monthly")}>
+          <MoneyInput value={data.salaryPartner} onChange={(v) => set({ salaryPartner: v })} />
+        </Field>
+        <Field label={t("bonus")} suffix={t("yearly")}>
+          <MoneyInput value={data.bonus} onChange={(v) => set({ bonus: v })} />
+        </Field>
+        <Field label={t("sideHustle")} suffix={t("monthly")}>
+          <MoneyInput value={data.sideHustle} onChange={(v) => set({ sideHustle: v })} />
+        </Field>
+        <Field label={t("rentalIncome")} suffix={t("monthly")}>
+          <MoneyInput value={data.rentalIncome} onChange={(v) => set({ rentalIncome: v })} />
+        </Field>
+        <Field label={t("salaryGrowth")} hint={lang === "zh" ? "每年加薪幅度" : "Annual raise expectation"}>
+          <PctSlider value={data.salaryGrowth} onChange={(v) => set({ salaryGrowth: v })} min={0} max={0.1} step={0.005} />
+        </Field>
+      </div>
+
+      <div style={{ marginTop: 16 }}>
+        <Toggle checked={data.cpfAuto} onChange={(v) => set({ cpfAuto: v })} label={t("cpfAuto")} />
+        <div style={{ fontSize: 12, color: "var(--fg-muted)", marginTop: 6 }}>{t("cpfAutoHint")}</div>
+      </div>
+
+      {/* Summary card */}
+      <div style={{
+        marginTop: 32, padding: 24, borderRadius: 20,
+        background: "linear-gradient(135deg, #F1FFF4 0%, #FFFFFF 60%)",
+        border: "1px solid var(--border-muted-card)",
+        display: "flex", alignItems: "center", justifyContent: "space-between", gap: 24,
+      }}>
+        <div>
+          <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: 0.5, textTransform: "uppercase", color: "var(--fg-muted)" }}>
+            {t("monthlyTotal")}
+          </div>
+          <div style={{ fontFamily: "var(--font-display)", fontSize: 44, fontWeight: 800, letterSpacing: "-1.5px", marginTop: 4 }}>
+            {FIRE.fmtMoney(totalMonthly)}
+          </div>
+        </div>
+        <div style={{ textAlign: "right", fontSize: 13, color: "var(--fg-muted)" }}>
+          <div>{lang === "zh" ? "年化" : "Annualized"}</div>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "var(--fg-default)", fontVariantNumeric: "tabular-nums" }}>
+            {FIRE.fmtMoney(totalMonthly * 12, { compact: true })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// =============== Assets step ===============
+function AssetsStep({ data, set, t, lang }) {
+  const liquid = (data.cashSavings || 0) + (data.investmentPortfolio || 0) + (data.cpfBalance || 0) + (data.otherAssets || 0);
+  const netWorth = liquid + (data.propertyValue || 0) - (data.propertyLoan || 0);
+
+  return (
+    <div>
+      <h2 style={{ fontFamily: "var(--font-display)", fontSize: 38, fontWeight: 800, letterSpacing: "-1.2px", marginBottom: 8 }}>
+        {t("assetsTitle")}
+      </h2>
+      <p style={{ color: "var(--fg-muted)", fontSize: 15, marginTop: 0, marginBottom: 32, maxWidth: 600 }}>{t("assetsIntro")}</p>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 20 }}>
+        <Field label={t("cashSavings")}><MoneyInput value={data.cashSavings} onChange={(v) => set({ cashSavings: v })} /></Field>
+        <Field label={t("investmentPortfolio")}><MoneyInput value={data.investmentPortfolio} onChange={(v) => set({ investmentPortfolio: v })} /></Field>
+        <Field label={t("cpfBalance")} hint={lang === "zh" ? "OA 与 SA 通常计入" : "Counts toward retirement"}>
+          <MoneyInput value={data.cpfBalance} onChange={(v) => set({ cpfBalance: v })} />
+        </Field>
+        <Field label={t("otherAssets")}><MoneyInput value={data.otherAssets} onChange={(v) => set({ otherAssets: v })} /></Field>
+        <Field label={t("propertyValue")} hint={lang === "zh" ? "自住房不计入 FIRE 数字" : "Not part of FIRE number"}>
+          <MoneyInput value={data.propertyValue} onChange={(v) => set({ propertyValue: v })} />
+        </Field>
+        <Field label={t("propertyLoan")}><MoneyInput value={data.propertyLoan} onChange={(v) => set({ propertyLoan: v })} /></Field>
+      </div>
+
+      <div style={{
+        marginTop: 32, padding: 24, borderRadius: 20,
+        background: "linear-gradient(135deg, #EBF0FF 0%, #FFFFFF 60%)",
+        border: "1px solid var(--border-muted-card)",
+        display: "grid", gridTemplateColumns: "1fr 1fr", gap: 24,
+      }}>
+        <div>
+          <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: 0.5, textTransform: "uppercase", color: "var(--fg-muted)" }}>
+            {t("netLiquid")}
+          </div>
+          <div style={{ fontFamily: "var(--font-display)", fontSize: 36, fontWeight: 800, letterSpacing: "-1.2px", marginTop: 4 }}>
+            {FIRE.fmtMoney(liquid)}
+          </div>
+        </div>
+        <div>
+          <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: 0.5, textTransform: "uppercase", color: "var(--fg-muted)" }}>
+            {t("netWorth")}
+          </div>
+          <div style={{ fontFamily: "var(--font-display)", fontSize: 36, fontWeight: 800, letterSpacing: "-1.2px", marginTop: 4, color: "#244FD4" }}>
+            {FIRE.fmtMoney(netWorth)}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// =============== Expenses step ===============
+function ExpensesStep({ data, set, t, lang }) {
+  const tierLabels = [
+    { id: "lean", name: t("leanFire"), color: "#929FB1" },
+    { id: "regular", name: t("regularFire"), color: "#0A0D11" },
+    { id: "fat", name: t("fatFire"), color: "#2B873F" },
+  ];
+
+  const groups = [
+    {
+      id: "fixed", label: t("catFixed"),
+      items: ["housing", "utilities", "insurance", "school", "childcare", "helper", "parents", "transport", "groceries"],
+    },
+    {
+      id: "flex", label: t("catFlex"),
+      items: ["eatOut", "travel", "entertainment", "shopping", "other"],
+    },
+    {
+      id: "risk", label: t("catRisk"),
+      items: ["healthSmall", "healthMajor"],
+    },
+  ];
+
+  const labelMap = {
+    housing: t("expHousing"), utilities: t("expUtilities"), groceries: t("expGroceries"),
+    eatOut: t("expEatOut"), transport: t("expTransport"), insurance: t("expInsurance"),
+    school: t("expSchool"), childcare: t("expChildcare"), helper: t("expHelper"),
+    parents: t("expParents"), entertainment: t("expEntertainment"), travel: t("expTravel"),
+    shopping: t("expShopping"), healthSmall: t("expHealthSmall"), healthMajor: t("expHealthMajor"),
+    other: t("expOther"),
+  };
+
+  const totalLean = FIRE.tieredMonthly(data.expenses, "lean");
+  const totalReg = FIRE.tieredMonthly(data.expenses, "regular");
+  const totalFat = FIRE.tieredMonthly(data.expenses, "fat");
+
+  return (
+    <div>
+      <h2 style={{ fontFamily: "var(--font-display)", fontSize: 38, fontWeight: 800, letterSpacing: "-1.2px", marginBottom: 8 }}>
+        {t("expensesTitle")}
+      </h2>
+      <p style={{ color: "var(--fg-muted)", fontSize: 15, marginTop: 0, marginBottom: 32, maxWidth: 640 }}>{t("expensesIntro")}</p>
+
+      {/* tier preview cards */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12, marginBottom: 32 }}>
+        {[["lean", totalLean, "#929FB1", t("leanFire")], ["regular", totalReg, "#0A0D11", t("regularFire")], ["fat", totalFat, "#2B873F", t("fatFire")]].map(([id, val, color, name]) => (
+          <div key={id} style={{
+            padding: 16, borderRadius: 16, border: "1px solid var(--border-muted-card)",
+            background: "var(--bg-default)",
+          }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+              <span style={{ width: 8, height: 8, borderRadius: 9999, background: color }} />
+              <span style={{ fontSize: 12, fontWeight: 700, color: "var(--fg-muted)", textTransform: "uppercase", letterSpacing: 0.4 }}>
+                {name}
+              </span>
+            </div>
+            <div style={{ fontSize: 22, fontWeight: 800, fontFamily: "var(--font-display)", letterSpacing: "-0.8px" }}>
+              {FIRE.fmtMoney(val)}
+              <span style={{ fontSize: 12, fontWeight: 500, color: "var(--fg-muted)", marginLeft: 4 }}>/mo</span>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Expense groups */}
+      {groups.map((g) => {
+        const groupTotal = g.items.reduce((a, k) => a + (data.expenses[k] || 0), 0);
+        return (
+          <div key={g.id} style={{ marginBottom: 28 }}>
+            <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 12 }}>
+              <h3 style={{ fontSize: 18, fontWeight: 700, margin: 0, letterSpacing: "-0.3px" }}>{g.label}</h3>
+              <div style={{ fontSize: 13, color: "var(--fg-muted)" }}>
+                {FIRE.fmtMoney(groupTotal)}<span style={{ marginLeft: 4 }}>{t("monthly")}</span>
+              </div>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12 }}>
+              {g.items.map((k) => {
+                const def = FIRE.TIER_DEFAULTS[k];
+                return (
+                  <div key={k} style={{
+                    padding: 14, borderRadius: 12, border: "1px solid var(--border-muted-card)",
+                    background: "var(--bg-default)",
+                  }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                      <span style={{ fontSize: 13, fontWeight: 600 }}>{labelMap[k]}</span>
+                      <div style={{ display: "flex", gap: 3 }}>
+                        {/* visual chip showing which tiers include this */}
+                        {["lean", "regular", "fat"].map((tier) => {
+                          const w = def[tier];
+                          return (
+                            <span key={tier} title={`${tier}: ${(w * 100).toFixed(0)}%`} style={{
+                              width: 6, height: 6, borderRadius: 9999,
+                              background: w >= 1 ? "#2B873F" : w > 0 ? "#FF902E" : "var(--gray-30)",
+                            }} />
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <MoneyInput
+                      value={data.expenses[k] || 0}
+                      onChange={(v) => set({ expenses: { ...data.expenses, [k]: v } })}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+
+      {/* Tier indicator legend */}
+      <div style={{
+        marginTop: 16, padding: 14, background: "var(--bg-muted)", borderRadius: 12,
+        fontSize: 12, color: "var(--fg-muted)", display: "flex", gap: 20, flexWrap: "wrap",
+      }}>
+        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span style={{ width: 8, height: 8, borderRadius: 9999, background: "#2B873F" }} />
+          {lang === "zh" ? "完全计入" : "Fully included"}
+        </span>
+        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span style={{ width: 8, height: 8, borderRadius: 9999, background: "#FF902E" }} />
+          {lang === "zh" ? "部分计入" : "Partial"}
+        </span>
+        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span style={{ width: 8, height: 8, borderRadius: 9999, background: "var(--gray-30)" }} />
+          {lang === "zh" ? "不计入" : "Excluded"}
+        </span>
+        <span style={{ marginLeft: "auto" }}>
+          {lang === "zh" ? "三个圆点对应 Lean / Regular / Fat 三档" : "Three dots = Lean / Regular / Fat tiers"}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// =============== Lifestyle / Risk step ===============
+function LifestyleStep({ data, set, t, lang }) {
+  return (
+    <div>
+      <h2 style={{ fontFamily: "var(--font-display)", fontSize: 38, fontWeight: 800, letterSpacing: "-1.2px", marginBottom: 8 }}>
+        {t("lifestyleTitle")}
+      </h2>
+      <p style={{ color: "var(--fg-muted)", fontSize: 15, marginTop: 0, marginBottom: 32, maxWidth: 600 }}>
+        {lang === "zh"
+          ? "微调通胀、回报和安全边际。新加坡最近三年通胀偏高，建议留更多空间。"
+          : "Tune inflation, returns, and your safety margin. SG inflation has run hotter recently — leave headroom."}
+      </p>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 24 }}>
+        <Field label={t("inflationLabel")} hint={t("inflationHint")}>
+          <PctSlider value={data.inflation} onChange={(v) => set({ inflation: v })} min={0.01} max={0.07} step={0.0025} />
+          <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+            {[
+              { label: lang === "zh" ? "长期 2.5%" : "Long-term 2.5%", v: 0.025 },
+              { label: lang === "zh" ? "近年 4%" : "Recent 4%", v: 0.04 },
+              { label: lang === "zh" ? "保守 5%" : "Cautious 5%", v: 0.05 },
+            ].map((p) => (
+              <button key={p.v} onClick={() => set({ inflation: p.v })} style={{
+                padding: "5px 10px", borderRadius: 9999,
+                border: "1px solid var(--border-default)",
+                background: Math.abs(data.inflation - p.v) < 0.001 ? "var(--gray-100)" : "var(--bg-default)",
+                color: Math.abs(data.inflation - p.v) < 0.001 ? "#fff" : "var(--fg-default)",
+                fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "var(--font-sans)",
+              }}>{p.label}</button>
+            ))}
+          </div>
+        </Field>
+
+        <Field label={t("returnsLabel")} hint={lang === "zh" ? "全球股票长期约 7% 名义。债券组合更低。" : "Global equities ~7% nominal long-term. Bond mix lower."}>
+          <PctSlider value={data.annualReturn} onChange={(v) => set({ annualReturn: v })} min={0.02} max={0.12} step={0.0025} />
+        </Field>
+
+        <Field label={t("sworLabel")} hint={t("sworHint")}>
+          <PctSlider value={data.swr} onChange={(v) => set({ swr: v })} min={0.025} max={0.06} step={0.0025} />
+        </Field>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+          <Field label={t("currentAge")}>
+            <input
+              type="number"
+              value={data.currentAge}
+              onChange={(e) => set({ currentAge: parseInt(e.target.value) || 0 })}
+              style={{
+                width: "100%", boxSizing: "border-box", padding: "11px 14px",
+                border: "1px solid var(--border-muted-input)", borderRadius: 10,
+                fontSize: 15, fontWeight: 600, fontFamily: "var(--font-sans)",
+                background: "var(--bg-default)",
+              }}
+            />
+          </Field>
+          <Field label={t("retireAge")}>
+            <input
+              type="number"
+              value={data.retireAge}
+              onChange={(e) => set({ retireAge: parseInt(e.target.value) || 0 })}
+              style={{
+                width: "100%", boxSizing: "border-box", padding: "11px 14px",
+                border: "1px solid var(--border-muted-input)", borderRadius: 10,
+                fontSize: 15, fontWeight: 600, fontFamily: "var(--font-sans)",
+                background: "var(--bg-default)",
+              }}
+            />
+          </Field>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+Object.assign(window, { IncomeStep, AssetsStep, ExpensesStep, LifestyleStep, Field, MoneyInput, PctSlider, Toggle });
+
+  </script>
+  <script type="text/babel">
+/* global React, FIRE, ExpenseDonut, ProjectionChart, CashflowWaterfall, FireTimeline, SensitivityChart, MonteCarloChart */
+const { useState: useStateR, useMemo: useMemoR, useEffect: useEffectR } = React;
+
+function ResultStep({ data, t, lang, onBack }) {
+  const [activeTier, setActiveTier] = useStateR("regular");
+  const [mcSeed, setMcSeed] = useStateR(0);
+
+  // ----- Compute core values -----
+  const calc = useMemoR(() => {
+    const monthly = {
+      lean: FIRE.tieredMonthly(data.expenses, "lean"),
+      regular: FIRE.tieredMonthly(data.expenses, "regular"),
+      fat: FIRE.tieredMonthly(data.expenses, "fat"),
+    };
+    const fireNum = {
+      lean: FIRE.fireNumber(monthly.lean, data.swr),
+      regular: FIRE.fireNumber(monthly.regular, data.swr),
+      fat: FIRE.fireNumber(monthly.fat, data.swr),
+    };
+    const liquid =
+      (data.cashSavings || 0) + (data.investmentPortfolio || 0) +
+      (data.cpfBalance || 0) + (data.otherAssets || 0);
+
+    const grossIncome =
+      (data.salaryYou || 0) + (data.salaryPartner || 0) +
+      (data.bonus || 0) / 12 + (data.rentalIncome || 0) + (data.sideHustle || 0);
+
+    const cpfBoost = data.cpfAuto ? ((data.salaryYou || 0) + (data.salaryPartner || 0)) * 0.37 : 0;
+    const totalMonthlyIncome = grossIncome;
+    const monthlySavings = Math.max(0, totalMonthlyIncome - monthly.regular) + cpfBoost;
+
+    const yrs = {
+      lean: FIRE.yearsToFire({
+        startAssets: liquid, monthlySavings: Math.max(0, totalMonthlyIncome - monthly.lean) + cpfBoost,
+        salaryGrowth: data.salaryGrowth, annualReturn: data.annualReturn, inflation: data.inflation,
+        monthlyExpensesToday: monthly.lean, swr: data.swr,
+      }),
+      regular: FIRE.yearsToFire({
+        startAssets: liquid, monthlySavings: Math.max(0, totalMonthlyIncome - monthly.regular) + cpfBoost,
+        salaryGrowth: data.salaryGrowth, annualReturn: data.annualReturn, inflation: data.inflation,
+        monthlyExpensesToday: monthly.regular, swr: data.swr,
+      }),
+      fat: FIRE.yearsToFire({
+        startAssets: liquid, monthlySavings: Math.max(0, totalMonthlyIncome - monthly.fat) + cpfBoost,
+        salaryGrowth: data.salaryGrowth, annualReturn: data.annualReturn, inflation: data.inflation,
+        monthlyExpensesToday: monthly.fat, swr: data.swr,
+      }),
+    };
+
+    const groups = FIRE.groupTotals(data.expenses, "regular");
+    return {
+      monthly, fireNum, liquid, totalMonthlyIncome, monthlySavings,
+      yrs, groups, cpfBoost,
+    };
+  }, [data]);
+
+  // ----- Sensitivity (regular tier) -----
+  const sens = useMemoR(() => FIRE.sensitivity({
+    startAssets: calc.liquid,
+    monthlySavings: calc.monthlySavings,
+    salaryGrowth: data.salaryGrowth,
+    annualReturn: data.annualReturn,
+    inflation: data.inflation,
+    monthlyExpensesToday: calc.monthly.regular,
+    swr: data.swr,
+  }), [calc, data]);
+
+  // ----- Monte Carlo -----
+  const mc = useMemoR(() => FIRE.monteCarlo({
+    startBalance: calc.fireNum[activeTier],
+    monthlyExpensesToday: calc.monthly[activeTier],
+    meanReturn: data.annualReturn,
+    inflationMean: data.inflation,
+  }), [calc, activeTier, data, mcSeed]);
+
+  // ----- Tier cards -----
+  const tiers = [
+    {
+      id: "lean",
+      name: t("leanFire"),
+      desc: t("leanDesc"),
+      monthly: calc.monthly.lean,
+      target: calc.fireNum.lean,
+      years: calc.yrs.lean.years,
+      color: "#929FB1",
+      bg: "linear-gradient(135deg, #F6F7F9 0%, #FFFFFF 60%)",
+    },
+    {
+      id: "regular",
+      name: t("regularFire"),
+      desc: t("regularDesc"),
+      monthly: calc.monthly.regular,
+      target: calc.fireNum.regular,
+      years: calc.yrs.regular.years,
+      color: "#0A0D11",
+      bg: "linear-gradient(135deg, #EBF0FF 0%, #FFFFFF 50%)",
+      featured: true,
+    },
+    {
+      id: "fat",
+      name: t("fatFire"),
+      desc: t("fatDesc"),
+      monthly: calc.monthly.fat,
+      target: calc.fireNum.fat,
+      years: calc.yrs.fat.years,
+      color: "#2B873F",
+      bg: "linear-gradient(135deg, #F1FFF4 0%, #FFFFFF 50%)",
+    },
+  ];
+
+  const breakdown = FIRE.tieredBreakdown(data.expenses, activeTier);
+  const projection = calc.yrs[activeTier];
+
+  return (
+    <div>
+      {/* Hero */}
+      <div style={{ marginBottom: 40 }}>
+        <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: 0.5, textTransform: "uppercase", color: "var(--fg-muted)", marginBottom: 8 }}>
+          {t("stepResult")}
+        </div>
+        <h1 style={{
+          fontFamily: "var(--font-display)", fontSize: 56, fontWeight: 800,
+          letterSpacing: "-2px", lineHeight: 1.05, marginBottom: 12, maxWidth: 760,
+        }}>
+          {t("resultTitle")}
+        </h1>
+        <p style={{ color: "var(--fg-muted)", fontSize: 17, maxWidth: 680, lineHeight: 1.5 }}>
+          {t("resultIntro")}
+        </p>
+      </div>
+
+      {/* Three-tier headline cards */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))", gap: 16, marginBottom: 40 }}>
+        {tiers.map((tier) => {
+          const onTrack = tier.years != null && data.currentAge + tier.years <= data.retireAge;
+          const active = activeTier === tier.id;
+          return (
+            <button
+              key={tier.id}
+              onClick={() => setActiveTier(tier.id)}
+              style={{
+                textAlign: "left", padding: 28, borderRadius: 24,
+                background: tier.bg,
+                border: active ? `2px solid ${tier.color}` : "1px solid var(--border-muted-card)",
+                boxShadow: active ? "var(--shadow-md)" : "var(--shadow-xs)",
+                cursor: "pointer", fontFamily: "var(--font-sans)",
+                position: "relative", transition: "all .15s ease",
+                outline: "none",
+              }}
+            >
+              {tier.featured && (
+                <div style={{
+                  position: "absolute", top: 14, right: 14, padding: "3px 10px",
+                  background: "#0A0D11", color: "#70FC8E", borderRadius: 9999,
+                  fontSize: 10, fontWeight: 700, letterSpacing: 0.6, textTransform: "uppercase",
+                }}>
+                  {lang === "zh" ? "推荐" : "Recommended"}
+                </div>
+              )}
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 16 }}>
+                <span style={{ width: 10, height: 10, borderRadius: 9999, background: tier.color }} />
+                <span style={{ fontSize: 13, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: "var(--fg-muted)" }}>
+                  {tier.name}
+                </span>
+              </div>
+              <div style={{
+                fontFamily: "var(--font-display)", fontSize: 44, fontWeight: 800,
+                letterSpacing: "-1.5px", lineHeight: 1, marginBottom: 6,
+              }}>
+                {FIRE.fmtMoney(tier.target, { compact: true })}
+              </div>
+              <div style={{ fontSize: 13, color: "var(--fg-muted)", marginBottom: 16 }}>
+                {FIRE.fmtMoney(tier.monthly)} {t("monthly")} {lang === "zh" ? "支出" : "spend"}
+              </div>
+              <p style={{ fontSize: 13, color: "var(--fg-default)", lineHeight: 1.5, margin: 0, marginBottom: 16 }}>
+                {tier.desc}
+              </p>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <div>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: "var(--fg-muted)", textTransform: "uppercase", letterSpacing: 0.4 }}>
+                    {t("yearsToFire")}
+                  </div>
+                  <div style={{ fontSize: 22, fontWeight: 800, fontFamily: "var(--font-display)", letterSpacing: "-0.6px" }}>
+                    {tier.years == null ? "30+" : tier.years === 0 ? t("alreadyThere") : `${tier.years}`}
+                    {tier.years != null && tier.years > 0 && (
+                      <span style={{ fontSize: 13, fontWeight: 600, color: "var(--fg-muted)", marginLeft: 4 }}>
+                        {t("yearsAway")}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div style={{
+                  padding: "4px 12px", borderRadius: 9999,
+                  background: tier.years === 0 ? "#E9FBEF" : onTrack ? "#E9FBEF" : "#FFEDED",
+                  color: tier.years === 0 ? "#2B873F" : onTrack ? "#2B873F" : "#C32B2B",
+                  fontSize: 11, fontWeight: 700,
+                }}>
+                  {tier.years === 0 ? "✓ " + t("alreadyThere") : onTrack ? "✓ " + t("onTrack") : t("behind")}
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Tier-aware section */}
+      <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 20, marginBottom: 20 }}>
+        {/* Net worth projection */}
+        <div style={{ padding: 28, borderRadius: 24, background: "var(--bg-default)", border: "1px solid var(--border-muted-card)", boxShadow: "var(--shadow-xs)" }}>
+          <div style={{ marginBottom: 16 }}>
+            <h3 style={{ fontSize: 20, fontWeight: 700, margin: 0, letterSpacing: "-0.4px" }}>{t("chartProjection")}</h3>
+            <p style={{ fontSize: 13, color: "var(--fg-muted)", margin: "4px 0 0" }}>{t("chartProjectionSub")}</p>
+          </div>
+          <ProjectionChart
+            history={projection.history.slice(0, Math.min(projection.history.length, 41))}
+            target={calc.fireNum[activeTier]}
+            currentAge={data.currentAge}
+            retireAge={data.retireAge}
+            lang={lang}
+          />
+        </div>
+
+        {/* Expense breakdown */}
+        <div style={{ padding: 28, borderRadius: 24, background: "var(--bg-default)", border: "1px solid var(--border-muted-card)", boxShadow: "var(--shadow-xs)" }}>
+          <div style={{ marginBottom: 16 }}>
+            <h3 style={{ fontSize: 20, fontWeight: 700, margin: 0, letterSpacing: "-0.4px" }}>{t("chartBreakdown")}</h3>
+            <p style={{ fontSize: 13, color: "var(--fg-muted)", margin: "4px 0 0" }}>
+              {tiers.find((x) => x.id === activeTier).name} · {t("chartBreakdownSub")}
+            </p>
+          </div>
+          <ExpenseDonut breakdown={breakdown} t={t} lang={lang} />
+        </div>
+      </div>
+
+      {/* Cash flow + Timeline */}
+      <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 20, marginBottom: 20 }}>
+        <div style={{ padding: 28, borderRadius: 24, background: "var(--bg-default)", border: "1px solid var(--border-muted-card)", boxShadow: "var(--shadow-xs)" }}>
+          <div style={{ marginBottom: 16 }}>
+            <h3 style={{ fontSize: 20, fontWeight: 700, margin: 0, letterSpacing: "-0.4px" }}>{t("chartCashflow")}</h3>
+            <p style={{ fontSize: 13, color: "var(--fg-muted)", margin: "4px 0 0" }}>{t("chartCashflowSub")}</p>
+          </div>
+          <CashflowWaterfall
+            t={t} lang={lang}
+            income={calc.totalMonthlyIncome}
+            fixed={calc.groups.fixed}
+            flex={calc.groups.flex}
+            risk={calc.groups.risk}
+            savings={Math.max(0, calc.totalMonthlyIncome - calc.monthly.regular)}
+          />
+        </div>
+
+        <div style={{ padding: 28, borderRadius: 24, background: "var(--bg-default)", border: "1px solid var(--border-muted-card)", boxShadow: "var(--shadow-xs)" }}>
+          <div style={{ marginBottom: 16 }}>
+            <h3 style={{ fontSize: 20, fontWeight: 700, margin: 0, letterSpacing: "-0.4px" }}>{t("chartTimeline")}</h3>
+          </div>
+          <FireTimeline
+            t={t} lang={lang}
+            currentAge={data.currentAge} retireAge={data.retireAge}
+            tiers={[
+              { name: t("leanFire"), years: calc.yrs.lean.years, color: "#929FB1" },
+              { name: t("regularFire"), years: calc.yrs.regular.years, color: "#0A0D11" },
+              { name: t("fatFire"), years: calc.yrs.fat.years, color: "#2B873F" },
+            ]}
+          />
+        </div>
+      </div>
+
+      {/* Sensitivity + Monte Carlo */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20, marginBottom: 32 }}>
+        <div style={{ padding: 28, borderRadius: 24, background: "var(--bg-default)", border: "1px solid var(--border-muted-card)", boxShadow: "var(--shadow-xs)" }}>
+          <div style={{ marginBottom: 16 }}>
+            <h3 style={{ fontSize: 20, fontWeight: 700, margin: 0, letterSpacing: "-0.4px" }}>{t("chartSensitivity")}</h3>
+            <p style={{ fontSize: 13, color: "var(--fg-muted)", margin: "4px 0 0" }}>{t("chartSensitivitySub")}</p>
+          </div>
+          <SensitivityChart scenarios={sens} lang={lang} />
+        </div>
+
+        <div style={{ padding: 28, borderRadius: 24, background: "var(--bg-default)", border: "1px solid var(--border-muted-card)", boxShadow: "var(--shadow-xs)" }}>
+          <div style={{ marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+            <div>
+              <h3 style={{ fontSize: 20, fontWeight: 700, margin: 0, letterSpacing: "-0.4px" }}>{t("chartMonteCarlo")}</h3>
+              <p style={{ fontSize: 13, color: "var(--fg-muted)", margin: "4px 0 0" }}>{t("chartMonteCarloSub")}</p>
+            </div>
+            <button
+              onClick={() => setMcSeed((s) => s + 1)}
+              style={{
+                padding: "7px 12px", borderRadius: 9999, border: "1px solid var(--border-default)",
+                background: "var(--bg-default)", fontSize: 12, fontWeight: 600, cursor: "pointer",
+                fontFamily: "var(--font-sans)", flexShrink: 0,
+              }}
+            >
+              ↻ {t("runSim")}
+            </button>
+          </div>
+          <MonteCarloChart result={mc} years={30} lang={lang} />
+        </div>
+      </div>
+
+      {/* Footer actions */}
+      <div style={{
+        display: "flex", justifyContent: "space-between", alignItems: "center",
+        padding: "20px 0", borderTop: "1px solid var(--border-muted)",
+      }}>
+        <div style={{ fontSize: 12, color: "var(--fg-muted)", maxWidth: 480 }}>{t("note")}</div>
+        <button onClick={onBack} style={{
+          padding: "11px 20px", borderRadius: 12, border: "1px solid var(--border-default)",
+          background: "var(--bg-default)", fontSize: 14, fontWeight: 600, cursor: "pointer",
+          fontFamily: "var(--font-sans)",
+        }}>
+          ← {t("startOver")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+window.ResultStep = ResultStep;
+
+  </script>
+  <script type="text/babel">
+
+// tweaks-panel.jsx
+// Reusable Tweaks shell + form-control helpers.
+//
+// Owns the host protocol (listens for __activate_edit_mode / __deactivate_edit_mode,
+// posts __edit_mode_available / __edit_mode_set_keys / __edit_mode_dismissed) so
+// individual prototypes don't re-roll it. Ships a consistent set of controls so you
+// don't hand-draw <input type="range">, segmented radios, steppers, etc.
+//
+// Usage (in an HTML file that loads React + Babel):
+//
+//   const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
+//     "primaryColor": "#D97757",
+//     "fontSize": 16,
+//     "density": "regular",
+//     "dark": false
+//   }/*EDITMODE-END*/;
+//
+//   function App() {
+//     const [t, setTweak] = useTweaks(TWEAK_DEFAULTS);
+//     return (
+//       <div style={{ fontSize: t.fontSize, color: t.primaryColor }}>
+//         Hello
+//         <TweaksPanel>
+//           <TweakSection label="Typography" />
+//           <TweakSlider label="Font size" value={t.fontSize} min={10} max={32} unit="px"
+//                        onChange={(v) => setTweak('fontSize', v)} />
+//           <TweakRadio  label="Density" value={t.density}
+//                        options={['compact', 'regular', 'comfy']}
+//                        onChange={(v) => setTweak('density', v)} />
+//           <TweakSection label="Theme" />
+//           <TweakColor  label="Primary" value={t.primaryColor}
+//                        onChange={(v) => setTweak('primaryColor', v)} />
+//           <TweakToggle label="Dark mode" value={t.dark}
+//                        onChange={(v) => setTweak('dark', v)} />
+//         </TweaksPanel>
+//       </div>
+//     );
+//   }
+//
+// ─────────────────────────────────────────────────────────────────────────────
+
+const __TWEAKS_STYLE = `
+  .twk-panel{position:fixed;right:16px;bottom:16px;z-index:2147483646;width:280px;
+    max-height:calc(100vh - 32px);display:flex;flex-direction:column;
+    background:rgba(250,249,247,.78);color:#29261b;
+    -webkit-backdrop-filter:blur(24px) saturate(160%);backdrop-filter:blur(24px) saturate(160%);
+    border:.5px solid rgba(255,255,255,.6);border-radius:14px;
+    box-shadow:0 1px 0 rgba(255,255,255,.5) inset,0 12px 40px rgba(0,0,0,.18);
+    font:11.5px/1.4 ui-sans-serif,system-ui,-apple-system,sans-serif;overflow:hidden}
+  .twk-hd{display:flex;align-items:center;justify-content:space-between;
+    padding:10px 8px 10px 14px;cursor:move;user-select:none}
+  .twk-hd b{font-size:12px;font-weight:600;letter-spacing:.01em}
+  .twk-x{appearance:none;border:0;background:transparent;color:rgba(41,38,27,.55);
+    width:22px;height:22px;border-radius:6px;cursor:default;font-size:13px;line-height:1}
+  .twk-x:hover{background:rgba(0,0,0,.06);color:#29261b}
+  .twk-body{padding:2px 14px 14px;display:flex;flex-direction:column;gap:10px;
+    overflow-y:auto;overflow-x:hidden;min-height:0;
+    scrollbar-width:thin;scrollbar-color:rgba(0,0,0,.15) transparent}
+  .twk-body::-webkit-scrollbar{width:8px}
+  .twk-body::-webkit-scrollbar-track{background:transparent;margin:2px}
+  .twk-body::-webkit-scrollbar-thumb{background:rgba(0,0,0,.15);border-radius:4px;
+    border:2px solid transparent;background-clip:content-box}
+  .twk-body::-webkit-scrollbar-thumb:hover{background:rgba(0,0,0,.25);
+    border:2px solid transparent;background-clip:content-box}
+  .twk-row{display:flex;flex-direction:column;gap:5px}
+  .twk-row-h{flex-direction:row;align-items:center;justify-content:space-between;gap:10px}
+  .twk-lbl{display:flex;justify-content:space-between;align-items:baseline;
+    color:rgba(41,38,27,.72)}
+  .twk-lbl>span:first-child{font-weight:500}
+  .twk-val{color:rgba(41,38,27,.5);font-variant-numeric:tabular-nums}
+
+  .twk-sect{font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;
+    color:rgba(41,38,27,.45);padding:10px 0 0}
+  .twk-sect:first-child{padding-top:0}
+
+  .twk-field{appearance:none;width:100%;height:26px;padding:0 8px;
+    border:.5px solid rgba(0,0,0,.1);border-radius:7px;
+    background:rgba(255,255,255,.6);color:inherit;font:inherit;outline:none}
+  .twk-field:focus{border-color:rgba(0,0,0,.25);background:rgba(255,255,255,.85)}
+  select.twk-field{padding-right:22px;
+    background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path fill='rgba(0,0,0,.5)' d='M0 0h10L5 6z'/></svg>");
+    background-repeat:no-repeat;background-position:right 8px center}
+
+  .twk-slider{appearance:none;-webkit-appearance:none;width:100%;height:4px;margin:6px 0;
+    border-radius:999px;background:rgba(0,0,0,.12);outline:none}
+  .twk-slider::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;
+    width:14px;height:14px;border-radius:50%;background:#fff;
+    border:.5px solid rgba(0,0,0,.12);box-shadow:0 1px 3px rgba(0,0,0,.2);cursor:default}
+  .twk-slider::-moz-range-thumb{width:14px;height:14px;border-radius:50%;
+    background:#fff;border:.5px solid rgba(0,0,0,.12);box-shadow:0 1px 3px rgba(0,0,0,.2);cursor:default}
+
+  .twk-seg{position:relative;display:flex;padding:2px;border-radius:8px;
+    background:rgba(0,0,0,.06);user-select:none}
+  .twk-seg-thumb{position:absolute;top:2px;bottom:2px;border-radius:6px;
+    background:rgba(255,255,255,.9);box-shadow:0 1px 2px rgba(0,0,0,.12);
+    transition:left .15s cubic-bezier(.3,.7,.4,1),width .15s}
+  .twk-seg.dragging .twk-seg-thumb{transition:none}
+  .twk-seg button{appearance:none;position:relative;z-index:1;flex:1;border:0;
+    background:transparent;color:inherit;font:inherit;font-weight:500;min-height:22px;
+    border-radius:6px;cursor:default;padding:4px 6px;line-height:1.2;
+    overflow-wrap:anywhere}
+
+  .twk-toggle{position:relative;width:32px;height:18px;border:0;border-radius:999px;
+    background:rgba(0,0,0,.15);transition:background .15s;cursor:default;padding:0}
+  .twk-toggle[data-on="1"]{background:#34c759}
+  .twk-toggle i{position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;
+    background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s}
+  .twk-toggle[data-on="1"] i{transform:translateX(14px)}
+
+  .twk-num{display:flex;align-items:center;height:26px;padding:0 0 0 8px;
+    border:.5px solid rgba(0,0,0,.1);border-radius:7px;background:rgba(255,255,255,.6)}
+  .twk-num-lbl{font-weight:500;color:rgba(41,38,27,.6);cursor:ew-resize;
+    user-select:none;padding-right:8px}
+  .twk-num input{flex:1;min-width:0;height:100%;border:0;background:transparent;
+    font:inherit;font-variant-numeric:tabular-nums;text-align:right;padding:0 8px 0 0;
+    outline:none;color:inherit;-moz-appearance:textfield}
+  .twk-num input::-webkit-inner-spin-button,.twk-num input::-webkit-outer-spin-button{
+    -webkit-appearance:none;margin:0}
+  .twk-num-unit{padding-right:8px;color:rgba(41,38,27,.45)}
+
+  .twk-btn{appearance:none;height:26px;padding:0 12px;border:0;border-radius:7px;
+    background:rgba(0,0,0,.78);color:#fff;font:inherit;font-weight:500;cursor:default}
+  .twk-btn:hover{background:rgba(0,0,0,.88)}
+  .twk-btn.secondary{background:rgba(0,0,0,.06);color:inherit}
+  .twk-btn.secondary:hover{background:rgba(0,0,0,.1)}
+
+  .twk-swatch{appearance:none;-webkit-appearance:none;width:56px;height:22px;
+    border:.5px solid rgba(0,0,0,.1);border-radius:6px;padding:0;cursor:default;
+    background:transparent;flex-shrink:0}
+  .twk-swatch::-webkit-color-swatch-wrapper{padding:0}
+  .twk-swatch::-webkit-color-swatch{border:0;border-radius:5.5px}
+  .twk-swatch::-moz-color-swatch{border:0;border-radius:5.5px}
+`;
+
+// ── useTweaks ───────────────────────────────────────────────────────────────
+// Single source of truth for tweak values. setTweak persists via the host
+// (__edit_mode_set_keys → host rewrites the EDITMODE block on disk).
+function useTweaks(defaults) {
+  const [values, setValues] = React.useState(defaults);
+  // Accepts either setTweak('key', value) or setTweak({ key: value, ... }) so a
+  // useState-style call doesn't write a "[object Object]" key into the persisted
+  // JSON block.
+  const setTweak = React.useCallback((keyOrEdits, val) => {
+    const edits = typeof keyOrEdits === 'object' && keyOrEdits !== null
+      ? keyOrEdits : { [keyOrEdits]: val };
+    setValues((prev) => ({ ...prev, ...edits }));
+    window.parent.postMessage({ type: '__edit_mode_set_keys', edits }, '*');
+  }, []);
+  return [values, setTweak];
+}
+
+// ── TweaksPanel ─────────────────────────────────────────────────────────────
+// Floating shell. Registers the protocol listener BEFORE announcing
+// availability — if the announce ran first, the host's activate could land
+// before our handler exists and the toolbar toggle would silently no-op.
+// The close button posts __edit_mode_dismissed so the host's toolbar toggle
+// flips off in lockstep; the host echoes __deactivate_edit_mode back which
+// is what actually hides the panel.
+function TweaksPanel({ title = 'Tweaks', children }) {
+  const [open, setOpen] = React.useState(false);
+  const dragRef = React.useRef(null);
+  const offsetRef = React.useRef({ x: 16, y: 16 });
+  const PAD = 16;
+
+  const clampToViewport = React.useCallback(() => {
+    const panel = dragRef.current;
+    if (!panel) return;
+    const w = panel.offsetWidth, h = panel.offsetHeight;
+    const maxRight = Math.max(PAD, window.innerWidth - w - PAD);
+    const maxBottom = Math.max(PAD, window.innerHeight - h - PAD);
+    offsetRef.current = {
+      x: Math.min(maxRight, Math.max(PAD, offsetRef.current.x)),
+      y: Math.min(maxBottom, Math.max(PAD, offsetRef.current.y)),
+    };
+    panel.style.right = offsetRef.current.x + 'px';
+    panel.style.bottom = offsetRef.current.y + 'px';
+  }, []);
+
+  React.useEffect(() => {
+    if (!open) return;
+    clampToViewport();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', clampToViewport);
+      return () => window.removeEventListener('resize', clampToViewport);
+    }
+    const ro = new ResizeObserver(clampToViewport);
+    ro.observe(document.documentElement);
+    return () => ro.disconnect();
+  }, [open, clampToViewport]);
+
+  React.useEffect(() => {
+    const onMsg = (e) => {
+      const t = e?.data?.type;
+      if (t === '__activate_edit_mode') setOpen(true);
+      else if (t === '__deactivate_edit_mode') setOpen(false);
+    };
+    window.addEventListener('message', onMsg);
+    window.parent.postMessage({ type: '__edit_mode_available' }, '*');
+    return () => window.removeEventListener('message', onMsg);
+  }, []);
+
+  const dismiss = () => {
+    setOpen(false);
+    window.parent.postMessage({ type: '__edit_mode_dismissed' }, '*');
+  };
+
+  const onDragStart = (e) => {
+    const panel = dragRef.current;
+    if (!panel) return;
+    const r = panel.getBoundingClientRect();
+    const sx = e.clientX, sy = e.clientY;
+    const startRight = window.innerWidth - r.right;
+    const startBottom = window.innerHeight - r.bottom;
+    const move = (ev) => {
+      offsetRef.current = {
+        x: startRight - (ev.clientX - sx),
+        y: startBottom - (ev.clientY - sy),
+      };
+      clampToViewport();
+    };
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  };
+
+  if (!open) return null;
+  return (
+    <>
+      <style>{__TWEAKS_STYLE}</style>
+      <div ref={dragRef} className="twk-panel"
+           style={{ right: offsetRef.current.x, bottom: offsetRef.current.y }}>
+        <div className="twk-hd" onMouseDown={onDragStart}>
+          <b>{title}</b>
+          <button className="twk-x" aria-label="Close tweaks"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={dismiss}>✕</button>
+        </div>
+        <div className="twk-body">{children}</div>
+      </div>
+    </>
+  );
+}
+
+// ── Layout helpers ──────────────────────────────────────────────────────────
+
+function TweakSection({ label, children }) {
+  return (
+    <>
+      <div className="twk-sect">{label}</div>
+      {children}
+    </>
+  );
+}
+
+function TweakRow({ label, value, children, inline = false }) {
+  return (
+    <div className={inline ? 'twk-row twk-row-h' : 'twk-row'}>
+      <div className="twk-lbl">
+        <span>{label}</span>
+        {value != null && <span className="twk-val">{value}</span>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+// ── Controls ────────────────────────────────────────────────────────────────
+
+function TweakSlider({ label, value, min = 0, max = 100, step = 1, unit = '', onChange }) {
+  return (
+    <TweakRow label={label} value={`${value}${unit}`}>
+      <input type="range" className="twk-slider" min={min} max={max} step={step}
+             value={value} onChange={(e) => onChange(Number(e.target.value))} />
+    </TweakRow>
+  );
+}
+
+function TweakToggle({ label, value, onChange }) {
+  return (
+    <div className="twk-row twk-row-h">
+      <div className="twk-lbl"><span>{label}</span></div>
+      <button type="button" className="twk-toggle" data-on={value ? '1' : '0'}
+              role="switch" aria-checked={!!value}
+              onClick={() => onChange(!value)}><i /></button>
+    </div>
+  );
+}
+
+function TweakRadio({ label, value, options, onChange }) {
+  const trackRef = React.useRef(null);
+  const [dragging, setDragging] = React.useState(false);
+  const opts = options.map((o) => (typeof o === 'object' ? o : { value: o, label: o }));
+  const idx = Math.max(0, opts.findIndex((o) => o.value === value));
+  const n = opts.length;
+
+  // The active value is read by pointer-move handlers attached for the lifetime
+  // of a drag — ref it so a stale closure doesn't fire onChange for every move.
+  const valueRef = React.useRef(value);
+  valueRef.current = value;
+
+  const segAt = (clientX) => {
+    const r = trackRef.current.getBoundingClientRect();
+    const inner = r.width - 4;
+    const i = Math.floor(((clientX - r.left - 2) / inner) * n);
+    return opts[Math.max(0, Math.min(n - 1, i))].value;
+  };
+
+  const onPointerDown = (e) => {
+    setDragging(true);
+    const v0 = segAt(e.clientX);
+    if (v0 !== valueRef.current) onChange(v0);
+    const move = (ev) => {
+      if (!trackRef.current) return;
+      const v = segAt(ev.clientX);
+      if (v !== valueRef.current) onChange(v);
+    };
+    const up = () => {
+      setDragging(false);
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+
+  return (
+    <TweakRow label={label}>
+      <div ref={trackRef} role="radiogroup" onPointerDown={onPointerDown}
+           className={dragging ? 'twk-seg dragging' : 'twk-seg'}>
+        <div className="twk-seg-thumb"
+             style={{ left: `calc(2px + ${idx} * (100% - 4px) / ${n})`,
+                      width: `calc((100% - 4px) / ${n})` }} />
+        {opts.map((o) => (
+          <button key={o.value} type="button" role="radio" aria-checked={o.value === value}>
+            {o.label}
+          </button>
+        ))}
+      </div>
+    </TweakRow>
+  );
+}
+
+function TweakSelect({ label, value, options, onChange }) {
+  return (
+    <TweakRow label={label}>
+      <select className="twk-field" value={value} onChange={(e) => onChange(e.target.value)}>
+        {options.map((o) => {
+          const v = typeof o === 'object' ? o.value : o;
+          const l = typeof o === 'object' ? o.label : o;
+          return <option key={v} value={v}>{l}</option>;
+        })}
+      </select>
+    </TweakRow>
+  );
+}
+
+function TweakText({ label, value, placeholder, onChange }) {
+  return (
+    <TweakRow label={label}>
+      <input className="twk-field" type="text" value={value} placeholder={placeholder}
+             onChange={(e) => onChange(e.target.value)} />
+    </TweakRow>
+  );
+}
+
+function TweakNumber({ label, value, min, max, step = 1, unit = '', onChange }) {
+  const clamp = (n) => {
+    if (min != null && n < min) return min;
+    if (max != null && n > max) return max;
+    return n;
+  };
+  const startRef = React.useRef({ x: 0, val: 0 });
+  const onScrubStart = (e) => {
+    e.preventDefault();
+    startRef.current = { x: e.clientX, val: value };
+    const decimals = (String(step).split('.')[1] || '').length;
+    const move = (ev) => {
+      const dx = ev.clientX - startRef.current.x;
+      const raw = startRef.current.val + dx * step;
+      const snapped = Math.round(raw / step) * step;
+      onChange(clamp(Number(snapped.toFixed(decimals))));
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+  return (
+    <div className="twk-num">
+      <span className="twk-num-lbl" onPointerDown={onScrubStart}>{label}</span>
+      <input type="number" value={value} min={min} max={max} step={step}
+             onChange={(e) => onChange(clamp(Number(e.target.value)))} />
+      {unit && <span className="twk-num-unit">{unit}</span>}
+    </div>
+  );
+}
+
+function TweakColor({ label, value, onChange }) {
+  return (
+    <div className="twk-row twk-row-h">
+      <div className="twk-lbl"><span>{label}</span></div>
+      <input type="color" className="twk-swatch" value={value}
+             onChange={(e) => onChange(e.target.value)} />
+    </div>
+  );
+}
+
+function TweakButton({ label, onClick, secondary = false }) {
+  return (
+    <button type="button" className={secondary ? 'twk-btn secondary' : 'twk-btn'}
+            onClick={onClick}>{label}</button>
+  );
+}
+
+Object.assign(window, {
+  useTweaks, TweaksPanel, TweakSection, TweakRow,
+  TweakSlider, TweakToggle, TweakRadio, TweakSelect,
+  TweakText, TweakNumber, TweakColor, TweakButton,
+});
+
+  </script>
+  <script type="text/babel">
+/* global React, ReactDOM, FIRE, I18N, IncomeStep, AssetsStep, ExpensesStep, LifestyleStep, ResultStep, TweaksPanel, useTweaks, TweakSection, TweakRadio, TweakSelect, TweakToggle */
+const { useState, useMemo, useEffect } = React;
+
+const STEPS = ["income", "assets", "expenses", "lifestyle", "result"];
+
+const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
+  "persona": "family",
+  "marketScenario": "neutral",
+  "showTips": true
+}/*EDITMODE-END*/;
+
+function applyScenario(data, scenario) {
+  if (scenario === "bull") return { ...data, annualReturn: 0.09, inflation: 0.025 };
+  if (scenario === "bear") return { ...data, annualReturn: 0.04, inflation: 0.05 };
+  return data;
+}
+
+function App() {
+  const [tweaks, setTweak] = useTweaks(TWEAK_DEFAULTS);
+  const [lang, setLang] = useState("en");
+  const [step, setStep] = useState(0);
+
+  // Initialize from persona
+  const [data, setData] = useState(() => {
+    const base = JSON.parse(JSON.stringify(FIRE.PERSONAS.family));
+    return base;
+  });
+
+  // Apply persona switch
+  useEffect(() => {
+    if (tweaks.persona && FIRE.PERSONAS[tweaks.persona]) {
+      setData(JSON.parse(JSON.stringify(FIRE.PERSONAS[tweaks.persona])));
+    }
+  }, [tweaks.persona]);
+
+  const effectiveData = useMemo(() => applyScenario(data, tweaks.marketScenario), [data, tweaks.marketScenario]);
+
+  const t = (key) => I18N[lang][key] || key;
+  const set = (patch) => setData((d) => ({ ...d, ...patch }));
+
+  // Initialize lucide icons (in case any get used)
+  useEffect(() => {
+    if (window.lucide) window.lucide.createIcons();
+  }, [step]);
+
+  const stepNames = [t("stepIncome"), t("stepAssets"), t("stepExpenses"), t("stepLifestyle"), t("stepResult")];
+
+  const next = () => setStep((s) => Math.min(s + 1, STEPS.length - 1));
+  const back = () => setStep((s) => Math.max(s - 1, 0));
+
+  return (
+    <div style={{ minHeight: "100vh", background: "var(--bg-muted)" }}>
+      {/* Top nav */}
+      <header style={{
+        background: "var(--bg-default)", borderBottom: "1px solid var(--border-muted)",
+        padding: "16px 32px", position: "sticky", top: 0, zIndex: 10,
+      }}>
+        <div style={{ maxWidth: 1280, margin: "0 auto", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <div style={{
+              width: 36, height: 36, borderRadius: 10, background: "#0A0D11",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              color: "#70FC8E", fontWeight: 800, fontSize: 18, letterSpacing: "-0.5px",
+            }}>
+              F
+            </div>
+            <div>
+              <div style={{ fontSize: 15, fontWeight: 700, letterSpacing: "-0.3px" }}>{t("appName")}</div>
+              <div style={{ fontSize: 11, color: "var(--fg-muted)", marginTop: -2 }}>{t("subtitle")}</div>
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {/* Persona quick-switch */}
+            <div style={{ display: "flex", gap: 4, padding: 3, background: "var(--gray-10)", borderRadius: 9999 }} className="persona-switch">
+              {[
+                { id: "family", label: lang === "zh" ? "家庭" : "Family" },
+                { id: "couple", label: lang === "zh" ? "夫妻" : "Couple" },
+                { id: "single", label: lang === "zh" ? "单身" : "Single" },
+              ].map((p) => (
+                <button key={p.id} onClick={() => setTweak("persona", p.id)} style={{
+                  padding: "6px 12px", borderRadius: 9999, border: "none",
+                  background: tweaks.persona === p.id ? "var(--bg-default)" : "transparent",
+                  boxShadow: tweaks.persona === p.id ? "var(--shadow-xs)" : "none",
+                  color: "var(--fg-default)", fontSize: 12, fontWeight: 600, cursor: "pointer",
+                  fontFamily: "var(--font-sans)",
+                }}>{p.label}</button>
+              ))}
+            </div>
+            <button onClick={() => setLang((l) => l === "en" ? "zh" : "en")} style={{
+              padding: "8px 14px", borderRadius: 9999, border: "1px solid var(--border-default)",
+              background: "var(--bg-default)", fontSize: 12, fontWeight: 700, cursor: "pointer",
+              fontFamily: "var(--font-sans)",
+            }}>
+              {t("langToggle")}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Progress stepper */}
+      <div style={{ background: "var(--bg-default)", borderBottom: "1px solid var(--border-muted)", padding: "20px 32px" }}>
+        <div style={{ maxWidth: 1280, margin: "0 auto", display: "flex", alignItems: "center", gap: 0, flexWrap: "wrap" }}>
+          {stepNames.map((name, i) => {
+            const done = i < step;
+            const active = i === step;
+            return (
+              <React.Fragment key={i}>
+                <button
+                  onClick={() => setStep(i)}
+                  style={{
+                    display: "flex", alignItems: "center", gap: 10,
+                    padding: "8px 14px", borderRadius: 9999, border: "none",
+                    background: active ? "var(--gray-100)" : "transparent",
+                    color: active ? "#fff" : done ? "var(--fg-default)" : "var(--fg-muted)",
+                    fontWeight: 600, fontSize: 13, cursor: "pointer",
+                    fontFamily: "var(--font-sans)",
+                  }}
+                >
+                  <span style={{
+                    width: 22, height: 22, borderRadius: 9999,
+                    background: active ? "#70FC8E" : done ? "#2B873F" : "var(--gray-20)",
+                    color: active ? "#0A0D11" : done ? "#fff" : "var(--fg-muted)",
+                    fontSize: 11, fontWeight: 800,
+                    display: "flex", alignItems: "center", justifyContent: "center",
+                  }}>
+                    {done ? "✓" : i + 1}
+                  </span>
+                  {name}
+                </button>
+                {i < stepNames.length - 1 && (
+                  <span style={{ flex: "0 0 24px", height: 1, background: "var(--gray-30)", margin: "0 4px" }} />
+                )}
+              </React.Fragment>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Body */}
+      <main style={{ maxWidth: 1280, margin: "0 auto", padding: "40px 32px 80px" }}>
+        {step === 0 && <IncomeStep data={effectiveData} set={set} t={t} lang={lang} />}
+        {step === 1 && <AssetsStep data={effectiveData} set={set} t={t} lang={lang} />}
+        {step === 2 && <ExpensesStep data={effectiveData} set={set} t={t} lang={lang} />}
+        {step === 3 && <LifestyleStep data={effectiveData} set={set} t={t} lang={lang} />}
+        {step === 4 && <ResultStep data={effectiveData} t={t} lang={lang} onBack={() => setStep(0)} />}
+
+        {/* Step nav buttons */}
+        {step < 4 && (
+          <div style={{
+            display: "flex", justifyContent: "space-between", marginTop: 48, gap: 16,
+          }}>
+            <button onClick={back} disabled={step === 0} style={{
+              padding: "13px 22px", borderRadius: 12, border: "1px solid var(--border-default)",
+              background: "var(--bg-default)", fontSize: 14, fontWeight: 600,
+              cursor: step === 0 ? "default" : "pointer", opacity: step === 0 ? 0.4 : 1,
+              fontFamily: "var(--font-sans)",
+            }}>
+              ← {t("back")}
+            </button>
+            <button onClick={next} style={{
+              padding: "13px 24px", borderRadius: 12, border: "none",
+              background: "#0A0D11", color: "#fff", fontSize: 14, fontWeight: 700,
+              cursor: "pointer", fontFamily: "var(--font-sans)",
+              display: "inline-flex", alignItems: "center", gap: 8,
+              boxShadow: "var(--shadow-md)",
+            }}>
+              {step === 3 ? t("seeResult") : t("next")} →
+            </button>
+          </div>
+        )}
+      </main>
+
+      {/* Tweaks panel */}
+      <TweaksPanel title="Tweaks">
+        <TweakSection label="Sample household">
+          <TweakRadio
+            label="Persona"
+            value={tweaks.persona}
+            onChange={(v) => setTweak("persona", v)}
+            options={[
+              { value: "family", label: "Family" },
+              { value: "couple", label: "Couple" },
+              { value: "single", label: "Single" },
+            ]}
+          />
+        </TweakSection>
+        <TweakSection label="Market scenario">
+          <TweakRadio
+            label="Outlook"
+            value={tweaks.marketScenario}
+            onChange={(v) => setTweak("marketScenario", v)}
+            options={[
+              { value: "bear", label: "Bear" },
+              { value: "neutral", label: "Plan" },
+              { value: "bull", label: "Bull" },
+            ]}
+          />
+          <div style={{ fontSize: 11, color: "var(--fg-muted)", marginTop: 4 }}>
+            Bear = 4% returns, 5% inflation. Bull = 9% returns, 2.5% inflation.
+          </div>
+        </TweakSection>
+      </TweaksPanel>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+
+  </script>
+</body>
+</html>
